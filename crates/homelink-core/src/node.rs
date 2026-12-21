@@ -1,0 +1,645 @@
+//! The running device: announces itself, tracks other devices, accepts and
+//! opens encrypted connections, and exposes a snapshot for the UI.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+use crate::proto::{Beacon, Intent, Msg, APP_TAG, DEFAULT_TCP_PORT, DISCOVERY_PORT, PROTOCOL_VERSION};
+use crate::secure::SecureStream;
+use crate::store::Store;
+use crate::{discovery, pairing, util};
+
+const BEACON_INTERVAL: Duration = Duration::from_secs(2);
+/// A device is shown as offline after missing three beacons.
+const ONLINE_WINDOW: Duration = Duration::from_secs(7);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const PING_INTERVAL: Duration = Duration::from_secs(1);
+const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The pairing code is replaced after this many wrong guesses.
+const MAX_PAIRING_FAILS: u32 = 3;
+
+/// Called whenever something the UI shows may have changed.
+pub type Notify = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Clone, Debug)]
+pub struct NodeOptions {
+    pub data_dir: PathBuf,
+    /// Preferred TCP port; a free one is picked if it is taken.
+    pub tcp_port: u16,
+    pub discovery_port: u16,
+    /// When false this device never shows a pairing code and refuses pairing.
+    /// Used for the unattended (headless) mode.
+    pub allow_pairing: bool,
+}
+
+impl NodeOptions {
+    pub fn new(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            tcp_port: DEFAULT_TCP_PORT,
+            discovery_port: DISCOVERY_PORT,
+            allow_pairing: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SessionState {
+    Idle,
+    Connecting,
+    Connected { rtt_ms: Option<f32> },
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct PeerView {
+    pub id: String,
+    pub name: String,
+    pub addr: Option<SocketAddr>,
+    pub online: bool,
+    pub paired: bool,
+    /// The connection this device opened to the peer.
+    pub session: SessionState,
+    /// True while the peer has a connection open to this device.
+    pub connected_to_us: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub my_id: String,
+    pub my_name: String,
+    pub tcp_port: u16,
+    pub pairing_code: Option<String>,
+    pub peers: Vec<PeerView>,
+    /// Latest status line for the user, e.g. the result of a pairing attempt.
+    pub notice: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Pair { id: String, code: String },
+    Connect { id: String },
+    Disconnect { id: String },
+    Forget { id: String },
+    Rename { name: String },
+    NewPairingCode,
+    /// Contact a device by address when discovery cannot see it.
+    AddByAddress { addr: SocketAddr },
+}
+
+struct Discovered {
+    name: String,
+    addr: SocketAddr,
+    last_seen: Instant,
+}
+
+struct Session {
+    state: SessionState,
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+struct Inner {
+    store: Store,
+    discovered: HashMap<String, Discovered>,
+    sessions: HashMap<String, Session>,
+    incoming: HashMap<String, u32>,
+    pairing_code: Option<String>,
+    pairing_fails: u32,
+    notice: Option<String>,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    notify: Notify,
+    private_key: Vec<u8>,
+    my_id: String,
+    tcp_port: u16,
+    allow_pairing: bool,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        // A panic in one task must not take the whole app down with a poisoned lock.
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn changed(&self) {
+        (self.notify)();
+    }
+
+    fn set_notice(&self, text: impl Into<String>) {
+        self.lock().notice = Some(text.into());
+        self.changed();
+    }
+
+    fn my_name(&self) -> String {
+        self.lock().store.config.name.clone()
+    }
+
+    fn save(&self, inner: &Inner) {
+        if let Err(e) = inner.store.save() {
+            tracing::error!("cannot save config: {e:#}");
+        }
+    }
+
+    fn set_session(&self, id: &str, state: SessionState) {
+        if let Some(session) = self.lock().sessions.get_mut(id) {
+            session.state = state;
+        }
+        self.changed();
+    }
+}
+
+#[derive(Clone)]
+pub struct NodeHandle {
+    shared: Arc<Shared>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl NodeHandle {
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let inner = self.shared.lock();
+        let now = Instant::now();
+        let mut peers: HashMap<String, PeerView> = HashMap::new();
+
+        for trusted in &inner.store.config.trusted {
+            peers.insert(
+                trusted.id.clone(),
+                PeerView {
+                    id: trusted.id.clone(),
+                    name: trusted.name.clone(),
+                    addr: trusted.last_addr.as_deref().and_then(|a| a.parse().ok()),
+                    online: false,
+                    paired: true,
+                    session: SessionState::Idle,
+                    connected_to_us: false,
+                },
+            );
+        }
+        for (id, found) in &inner.discovered {
+            let online = now.duration_since(found.last_seen) < ONLINE_WINDOW;
+            let view = peers.entry(id.clone()).or_insert_with(|| PeerView {
+                id: id.clone(),
+                name: found.name.clone(),
+                addr: None,
+                online: false,
+                paired: false,
+                session: SessionState::Idle,
+                connected_to_us: false,
+            });
+            // Unpaired devices disappear from the list once they go offline.
+            view.online = online;
+            view.addr = Some(found.addr);
+            view.name = found.name.clone();
+        }
+        for (id, session) in &inner.sessions {
+            if let Some(view) = peers.get_mut(id) {
+                view.session = session.state.clone();
+            }
+        }
+        for (id, count) in &inner.incoming {
+            if let Some(view) = peers.get_mut(id) {
+                view.connected_to_us = *count > 0;
+            }
+        }
+
+        let mut peers: Vec<PeerView> =
+            peers.into_values().filter(|p| p.paired || p.online).collect();
+        peers.sort_by(|a, b| {
+            (!a.paired, !a.online, a.name.to_lowercase(), &a.id)
+                .cmp(&(!b.paired, !b.online, b.name.to_lowercase(), &b.id))
+        });
+
+        Snapshot {
+            my_id: self.shared.my_id.clone(),
+            my_name: inner.store.config.name.clone(),
+            tcp_port: self.shared.tcp_port,
+            pairing_code: inner.pairing_code.clone(),
+            peers,
+            notice: inner.notice.clone(),
+        }
+    }
+}
+
+/// Starts the node on the current Tokio runtime.
+pub async fn start(options: NodeOptions, notify: Notify) -> Result<NodeHandle> {
+    let store = Store::load_or_create(&options.data_dir)?;
+    let private_key = store.private_key()?;
+    let my_id = util::device_id(&store.public_key()?);
+
+    let listener = match TcpListener::bind(("0.0.0.0", options.tcp_port)).await {
+        Ok(listener) => listener,
+        // Another instance on this PC already has the usual port.
+        Err(_) => TcpListener::bind(("0.0.0.0", 0)).await.context("cannot open a TCP port")?,
+    };
+    let tcp_port = listener.local_addr()?.port();
+    let udp = Arc::new(discovery::bind(options.discovery_port)?);
+
+    let shared = Arc::new(Shared {
+        inner: Mutex::new(Inner {
+            store,
+            discovered: HashMap::new(),
+            sessions: HashMap::new(),
+            incoming: HashMap::new(),
+            pairing_code: options.allow_pairing.then(pairing::new_code),
+            pairing_fails: 0,
+            notice: None,
+        }),
+        notify,
+        private_key,
+        my_id,
+        tcp_port,
+        allow_pairing: options.allow_pairing,
+    });
+    tracing::info!(id = %shared.my_id, tcp_port, "node started");
+
+    let (commands, command_rx) = mpsc::unbounded_channel();
+    tokio::spawn(beacon_loop(shared.clone(), udp.clone(), options.discovery_port));
+    tokio::spawn(discovery_loop(shared.clone(), udp));
+    tokio::spawn(accept_loop(shared.clone(), listener));
+    tokio::spawn(command_loop(shared.clone(), command_rx));
+    tokio::spawn(tick_loop(shared.clone()));
+
+    Ok(NodeHandle { shared, commands })
+}
+
+async fn beacon_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>, port: u16) {
+    loop {
+        let beacon = Beacon {
+            app: APP_TAG.to_string(),
+            v: PROTOCOL_VERSION,
+            id: shared.my_id.clone(),
+            name: shared.my_name(),
+            port: shared.tcp_port,
+        };
+        discovery::send_beacon(&udp, &beacon, port).await;
+        tokio::time::sleep(BEACON_INTERVAL).await;
+    }
+}
+
+async fn discovery_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>) {
+    let mut buf = [0u8; 2048];
+    loop {
+        let (len, from) = match udp.recv_from(&mut buf).await {
+            Ok(received) => received,
+            Err(_) => {
+                // Windows reports ICMP errors from earlier sends here; they are harmless.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Some(beacon) = discovery::parse_beacon(&buf[..len]) else { continue };
+        if beacon.id == shared.my_id {
+            continue;
+        }
+        let addr = SocketAddr::new(from.ip(), beacon.port);
+        let previous = shared.lock().discovered.insert(
+            beacon.id.clone(),
+            Discovered { name: beacon.name.clone(), addr, last_seen: Instant::now() },
+        );
+        match previous {
+            None => {
+                tracing::info!(id = %beacon.id, name = %beacon.name, %addr, "device discovered");
+                shared.changed();
+            }
+            Some(old) if old.addr != addr || old.name != beacon.name => shared.changed(),
+            Some(_) => {}
+        }
+    }
+}
+
+/// Wakes the UI once a second so devices that stopped announcing turn offline.
+async fn tick_loop(shared: Arc<Shared>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        shared.changed();
+    }
+}
+
+async fn accept_loop(shared: Arc<Shared>, listener: TcpListener) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, from)) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_incoming(shared, stream).await {
+                        tracing::debug!(%from, "incoming connection ended: {e:#}");
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!("accept failed: {e}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+async fn handle_incoming(shared: Arc<Shared>, stream: TcpStream) -> Result<()> {
+    let mut stream = SecureStream::accept(stream, &shared.private_key).await?;
+    let (claimed_id, their_name, intent) = match stream.recv_timeout(REPLY_TIMEOUT).await? {
+        Msg::Hello { id, name, intent } => (id, name, intent),
+        _ => bail!("expected hello"),
+    };
+    let their_key = stream.remote_static().to_vec();
+    let their_id = util::device_id(&their_key);
+    if claimed_id != their_id {
+        stream.send(&Msg::Reject { reason: "device ID does not match its key".into() }).await?;
+        bail!("peer claimed an ID that is not its own");
+    }
+    let their_addr = stream.peer_addr();
+
+    match intent {
+        Intent::Info => {
+            stream.send(&Msg::HelloAck { name: shared.my_name() }).await?;
+        }
+        Intent::Session => {
+            let trusted = shared.lock().store.trusted_by_key(&their_key).is_some();
+            if !trusted {
+                stream.send(&Msg::Reject { reason: "this device is not paired".into() }).await?;
+                bail!("unpaired device {their_id} asked for a session");
+            }
+            {
+                let mut inner = shared.lock();
+                inner.store.upsert_trusted(&their_key, &their_name, None);
+                shared.save(&inner);
+                *inner.incoming.entry(their_id.clone()).or_insert(0) += 1;
+            }
+            shared.changed();
+            let result = serve_session(&shared, &mut stream).await;
+            {
+                let mut inner = shared.lock();
+                if let Some(count) = inner.incoming.get_mut(&their_id) {
+                    *count = count.saturating_sub(1);
+                }
+            }
+            shared.changed();
+            result?;
+        }
+        Intent::Pair => {
+            let code = shared.lock().pairing_code.clone();
+            let Some(code) = code.filter(|_| shared.allow_pairing) else {
+                stream
+                    .send(&Msg::Reject { reason: "pairing is turned off on that device".into() })
+                    .await?;
+                bail!("pairing refused: not allowed");
+            };
+            stream.send(&Msg::HelloAck { name: shared.my_name() }).await?;
+            let accepted = pairing::respond(&mut stream, &code, &their_id, &shared.my_id).await?;
+            if !accepted {
+                let replaced = {
+                    let mut inner = shared.lock();
+                    inner.pairing_fails += 1;
+                    let replace = inner.pairing_fails >= MAX_PAIRING_FAILS;
+                    if replace {
+                        inner.pairing_code = Some(pairing::new_code());
+                        inner.pairing_fails = 0;
+                    }
+                    replace
+                };
+                shared.set_notice(if replaced {
+                    format!("{their_name} entered a wrong code too often. A new code was made.")
+                } else {
+                    format!("{their_name} entered a wrong pairing code.")
+                });
+                bail!("wrong pairing code from {their_id}");
+            }
+            {
+                let mut inner = shared.lock();
+                // Remember the port from discovery, not the temporary one this connection came from.
+                let addr = inner
+                    .discovered
+                    .get(&their_id)
+                    .map(|d| d.addr.to_string())
+                    .or_else(|| their_addr.map(|a| a.to_string()));
+                inner.store.upsert_trusted(&their_key, &their_name, addr);
+                shared.save(&inner);
+                // Each code works once.
+                inner.pairing_code = Some(pairing::new_code());
+                inner.pairing_fails = 0;
+            }
+            stream.send(&Msg::PairDone).await?;
+            shared.set_notice(format!("Paired with {their_name}."));
+        }
+    }
+    Ok(())
+}
+
+/// Phase 1 sessions only answer pings; file transfer and screen sharing plug in here later.
+async fn serve_session(shared: &Shared, stream: &mut SecureStream) -> Result<()> {
+    stream.send(&Msg::HelloAck { name: shared.my_name() }).await?;
+    loop {
+        match stream.recv_timeout(Duration::from_secs(15)).await? {
+            Msg::Ping { n } => stream.send(&Msg::Pong { n }).await?,
+            Msg::Bye => return Ok(()),
+            _ => bail!("unexpected message in session"),
+        }
+    }
+}
+
+async fn command_loop(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver<Command>) {
+    while let Some(command) = commands.recv().await {
+        match command {
+            Command::Pair { id, code } => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    match pair_with(&shared, &id, &code).await {
+                        Ok(name) => shared.set_notice(format!("Paired with {name}.")),
+                        Err(e) => shared.set_notice(format!("Pairing failed: {e}")),
+                    }
+                });
+            }
+            Command::Connect { id } => start_session(&shared, id),
+            Command::Disconnect { id } => {
+                if let Some(session) = shared.lock().sessions.get(&id) {
+                    session.cancel.notify_one();
+                }
+            }
+            Command::Forget { id } => {
+                {
+                    let mut inner = shared.lock();
+                    if let Some(session) = inner.sessions.remove(&id) {
+                        session.cancel.notify_one();
+                    }
+                    inner.store.forget(&id);
+                    shared.save(&inner);
+                }
+                shared.changed();
+            }
+            Command::Rename { name } => {
+                let name = name.trim().to_string();
+                if !name.is_empty() {
+                    let mut inner = shared.lock();
+                    inner.store.config.name = name;
+                    shared.save(&inner);
+                }
+                shared.changed();
+            }
+            Command::NewPairingCode => {
+                if shared.allow_pairing {
+                    let mut inner = shared.lock();
+                    inner.pairing_code = Some(pairing::new_code());
+                    inner.pairing_fails = 0;
+                }
+                shared.changed();
+            }
+            Command::AddByAddress { addr } => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    match probe(&shared, addr).await {
+                        Ok(name) => shared.set_notice(format!("Found {name} at {addr}.")),
+                        Err(e) => shared.set_notice(format!("Nothing found at {addr}: {e}")),
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// The address to reach a device at: fresh discovery first, then the last known one.
+fn address_of(shared: &Shared, id: &str) -> Option<SocketAddr> {
+    let inner = shared.lock();
+    inner.discovered.get(id).map(|d| d.addr).or_else(|| {
+        inner
+            .store
+            .trusted_by_id(id)
+            .and_then(|t| t.last_addr.as_deref())
+            .and_then(|a| a.parse().ok())
+    })
+}
+
+async fn open(shared: &Shared, addr: SocketAddr) -> Result<SecureStream> {
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+        .await
+        .map_err(|_| anyhow!("no answer from {addr}"))?
+        .with_context(|| format!("cannot reach {addr}"))?;
+    SecureStream::connect(tcp, &shared.private_key).await
+}
+
+/// Sends the hello and waits for the answer, so a refusal is always read
+/// before anything else is sent. Returns the other device's name.
+async fn hello(shared: &Shared, stream: &mut SecureStream, intent: Intent) -> Result<String> {
+    stream
+        .send(&Msg::Hello { id: shared.my_id.clone(), name: shared.my_name(), intent })
+        .await?;
+    match stream.recv_timeout(REPLY_TIMEOUT).await? {
+        Msg::HelloAck { name } => Ok(name),
+        Msg::Reject { reason } => bail!("{reason}"),
+        _ => bail!("unexpected reply"),
+    }
+}
+
+async fn probe(shared: &Shared, addr: SocketAddr) -> Result<String> {
+    let mut stream = open(shared, addr).await?;
+    let name = hello(shared, &mut stream, Intent::Info).await?;
+    let id = util::device_id(stream.remote_static());
+    if id == shared.my_id {
+        bail!("that is this device");
+    }
+    shared.lock().discovered.insert(
+        id,
+        Discovered { name: name.clone(), addr, last_seen: Instant::now() },
+    );
+    Ok(name)
+}
+
+async fn pair_with(shared: &Shared, id: &str, code: &str) -> Result<String> {
+    let code = pairing::normalize_code(code);
+    if code.len() != 6 {
+        bail!("the code has 6 digits");
+    }
+    let addr = address_of(shared, id).ok_or_else(|| anyhow!("device address is not known"))?;
+    let mut stream = open(shared, addr).await?;
+    let their_key = stream.remote_static().to_vec();
+    if util::device_id(&their_key) != id {
+        bail!("a different device answered at that address");
+    }
+    let name = hello(shared, &mut stream, Intent::Pair).await?;
+    pairing::initiate(&mut stream, &code, &shared.my_id, id).await?;
+
+    let mut inner = shared.lock();
+    inner.store.upsert_trusted(&their_key, &name, Some(addr.to_string()));
+    shared.save(&inner);
+    Ok(name)
+}
+
+fn start_session(shared: &Arc<Shared>, id: String) {
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    {
+        let mut inner = shared.lock();
+        if let Some(existing) = inner.sessions.get(&id) {
+            if matches!(existing.state, SessionState::Connecting | SessionState::Connected { .. }) {
+                return;
+            }
+        }
+        inner.sessions.insert(
+            id.clone(),
+            Session { state: SessionState::Connecting, cancel: cancel.clone() },
+        );
+    }
+    shared.changed();
+
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let outcome = run_session(&shared, &id, &cancel).await;
+        let state = match outcome {
+            Ok(()) => SessionState::Idle,
+            Err(e) => SessionState::Failed(e.to_string()),
+        };
+        shared.set_session(&id, state);
+    });
+}
+
+async fn run_session(shared: &Shared, id: &str, cancel: &tokio::sync::Notify) -> Result<()> {
+    let expected_key = {
+        let inner = shared.lock();
+        let trusted = inner.store.trusted_by_id(id).ok_or_else(|| anyhow!("device is not paired"))?;
+        util::from_hex(&trusted.public_key)?
+    };
+    let addr = address_of(shared, id).ok_or_else(|| anyhow!("device address is not known"))?;
+    let mut stream = open(shared, addr).await?;
+    // The handshake proved which key is on the other end; it must be the paired one.
+    if stream.remote_static() != expected_key.as_slice() {
+        bail!("the device at that address is not the paired one");
+    }
+    let name = hello(shared, &mut stream, Intent::Session).await?;
+    {
+        let mut inner = shared.lock();
+        inner.store.upsert_trusted(&expected_key, &name, Some(addr.to_string()));
+        shared.save(&inner);
+    }
+    shared.set_session(id, SessionState::Connected { rtt_ms: None });
+
+    let mut n = 0u64;
+    loop {
+        n += 1;
+        let sent = Instant::now();
+        stream.send(&Msg::Ping { n }).await?;
+        match stream.recv_timeout(REPLY_TIMEOUT).await? {
+            Msg::Pong { n: echoed } if echoed == n => {}
+            _ => bail!("connection lost"),
+        }
+        let rtt_ms = sent.elapsed().as_secs_f32() * 1000.0;
+        shared.set_session(id, SessionState::Connected { rtt_ms: Some(rtt_ms) });
+
+        tokio::select! {
+            _ = tokio::time::sleep(PING_INTERVAL) => {}
+            _ = cancel.notified() => {
+                let _ = stream.send(&Msg::Bye).await;
+                return Ok(());
+            }
+        }
+    }
+}

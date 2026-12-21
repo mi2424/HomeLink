@@ -1,0 +1,12 @@
+[package]
+name = "homelink"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+eframe = "0.38.1"
+homelink-core = { version = "0.1.0", path = "../homelink-core" }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
