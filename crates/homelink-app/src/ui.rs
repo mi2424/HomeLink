@@ -1,13 +1,18 @@
-//! The main window: this device's ID and pairing code, and the list of other devices.
+//! The main window: this device's ID and pairing code, the list of other
+//! devices, and the file transfers.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use eframe::egui::{self, Color32, RichText};
 use homelink_core::proto::DEFAULT_TCP_PORT;
-use homelink_core::{node, util, Command, NodeHandle, NodeOptions, PeerView, SessionState};
+use homelink_core::{
+    node, util, Command, NodeHandle, NodeOptions, PeerView, SessionState, Snapshot, TransferState,
+    TransferView,
+};
 
 use crate::{report, RendererChoice};
 
@@ -37,8 +42,9 @@ pub fn run(
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("HomeLink")
-            .with_inner_size([540.0, 660.0])
-            .with_min_inner_size([420.0, 420.0]),
+            .with_inner_size([560.0, 720.0])
+            .with_min_inner_size([440.0, 420.0])
+            .with_drag_and_drop(true),
         renderer,
         ..Default::default()
     };
@@ -62,6 +68,7 @@ pub fn run(
                 rename: None,
                 add_address: String::new(),
                 add_error: None,
+                dropped: Vec::new(),
             }))
         }),
     );
@@ -87,6 +94,8 @@ struct App {
     rename: Option<String>,
     add_address: String,
     add_error: Option<String>,
+    /// Files dropped on the window, waiting for the user to pick a device.
+    dropped: Vec<PathBuf>,
 }
 
 /// Accepts "192.168.1.20" (default port) or "192.168.1.20:47801".
@@ -97,15 +106,55 @@ fn parse_address(text: &str) -> Option<SocketAddr> {
         .or_else(|| text.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, DEFAULT_TCP_PORT)))
 }
 
+fn human_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b < KB {
+        format!("{bytes} B")
+    } else if b < KB * KB {
+        format!("{:.0} KB", b / KB)
+    } else if b < KB * KB * KB {
+        format!("{:.1} MB", b / KB / KB)
+    } else {
+        format!("{:.2} GB", b / KB / KB / KB)
+    }
+}
+
+fn human_time(seconds: f64) -> String {
+    let s = seconds.round() as u64;
+    if s < 60 {
+        format!("{s} s")
+    } else if s < 3600 {
+        format!("{} min {} s", s / 60, s % 60)
+    } else {
+        format!("{} h {} min", s / 3600, (s % 3600) / 60)
+    }
+}
+
+fn open_in_explorer(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    if let Err(e) = std::process::Command::new("explorer").arg(path).spawn() {
+        tracing::warn!("cannot open {}: {e}", path.display());
+    }
+}
+
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 5.0, color);
 }
 
+fn group<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Frame::group(ui.style())
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui)
+        })
+        .inner
+}
+
 impl App {
     fn this_device(&mut self, ui: &mut egui::Ui, name: &str, id: &str, code: Option<&str>) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        group(ui, |ui| {
             ui.label(RichText::new("This PC").strong());
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -150,8 +199,7 @@ impl App {
     }
 
     fn device_row(&mut self, ui: &mut egui::Ui, peer: &PeerView) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(ui.available_width());
+        group(ui, |ui| {
             ui.horizontal(|ui| {
                 status_dot(ui, if peer.online { GREEN } else { GRAY });
                 ui.label(RichText::new(&peer.name).strong().size(15.0));
@@ -186,8 +234,24 @@ impl App {
             }
 
             ui.add_space(2.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if peer.paired {
+                    let reachable = peer.addr.is_some();
+                    if ui.add_enabled(reachable, egui::Button::new("Send files...")).clicked() {
+                        if let Some(paths) =
+                            rfd::FileDialog::new().set_title("Choose files to send").pick_files()
+                        {
+                            self.node.send(Command::SendFiles { id: peer.id.clone(), paths });
+                        }
+                    }
+                    if ui.add_enabled(reachable, egui::Button::new("Send folder...")).clicked() {
+                        if let Some(folder) =
+                            rfd::FileDialog::new().set_title("Choose a folder to send").pick_folder()
+                        {
+                            self.node
+                                .send(Command::SendFiles { id: peer.id.clone(), paths: vec![folder] });
+                        }
+                    }
                     let active = matches!(
                         peer.session,
                         SessionState::Connecting | SessionState::Connected { .. }
@@ -197,7 +261,7 @@ impl App {
                             self.node.send(Command::Disconnect { id: peer.id.clone() });
                         }
                     } else if ui
-                        .add_enabled(peer.addr.is_some(), egui::Button::new("Connect"))
+                        .add_enabled(reachable, egui::Button::new("Test connection"))
                         .clicked()
                     {
                         self.node.send(Command::Connect { id: peer.id.clone() });
@@ -225,9 +289,154 @@ impl App {
         });
     }
 
+    /// Files dropped on the window: with one paired PC they go straight to it,
+    /// otherwise the user picks which PC gets them.
+    fn dropped_files(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let new: Vec<PathBuf> =
+            ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !new.is_empty() {
+            self.dropped = new;
+        }
+        if self.dropped.is_empty() {
+            return;
+        }
+        let targets: Vec<&PeerView> =
+            snapshot.peers.iter().filter(|p| p.paired && p.addr.is_some()).collect();
+        if let [only] = targets.as_slice() {
+            let paths = std::mem::take(&mut self.dropped);
+            self.node.send(Command::SendFiles { id: only.id.clone(), paths });
+            return;
+        }
+        group(ui, |ui| {
+            if targets.is_empty() {
+                ui.label("Pair with another PC first, then drop the files again.");
+                if ui.button("OK").clicked() {
+                    self.dropped.clear();
+                }
+                return;
+            }
+            ui.label(format!("Send {} dropped item(s) to:", self.dropped.len()));
+            ui.horizontal_wrapped(|ui| {
+                for peer in targets {
+                    if ui.button(&peer.name).clicked() {
+                        let paths = std::mem::take(&mut self.dropped);
+                        self.node.send(Command::SendFiles { id: peer.id.clone(), paths });
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.dropped.clear();
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
+    fn transfer_row(&mut self, ui: &mut egui::Ui, t: &TransferView) {
+        group(ui, |ui| {
+            let direction = if t.incoming { "From" } else { "To" };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&t.label).strong());
+                ui.label(RichText::new(format!("{direction} {}", t.peer_name)).weak());
+            });
+            let fraction = if t.total > 0 { t.done as f32 / t.total as f32 } else { 0.0 };
+            let amount = format!("{} of {}", human_bytes(t.done), human_bytes(t.total));
+
+            match &t.state {
+                TransferState::Preparing => {
+                    ui.label("Looking at the files...");
+                }
+                TransferState::Running => {
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                    let mut line = amount;
+                    if t.bytes_per_sec > 1.0 {
+                        line.push_str(&format!("  ·  {}/s", human_bytes(t.bytes_per_sec as u64)));
+                        let left = t.total.saturating_sub(t.done) as f64 / t.bytes_per_sec;
+                        line.push_str(&format!("  ·  {} left", human_time(left)));
+                    }
+                    ui.label(RichText::new(line).weak());
+                }
+                TransferState::Done { skipped } => {
+                    let done = format!("Finished  ·  {}", human_bytes(t.total));
+                    if skipped.is_empty() {
+                        ui.colored_label(GREEN, done);
+                    } else {
+                        ui.colored_label(GREEN, done);
+                        ui.colored_label(
+                            RED,
+                            format!("{} item(s) could not be read and were left out", skipped.len()),
+                        )
+                        .on_hover_text(skipped.join("\n"));
+                    }
+                }
+                TransferState::Failed(reason) => {
+                    ui.colored_label(RED, format!("Stopped at {amount}: {reason}"));
+                    ui.label(
+                        RichText::new("Send it again to continue from where it stopped.").weak(),
+                    );
+                }
+                TransferState::Cancelled => {
+                    ui.label(format!("Cancelled at {amount}"));
+                }
+            }
+
+            ui.horizontal(|ui| {
+                if matches!(t.state, TransferState::Preparing | TransferState::Running)
+                    && ui.button("Cancel").clicked()
+                {
+                    self.node.send(Command::CancelTransfer { id: t.id });
+                }
+                if let Some(folder) = &t.folder {
+                    if ui.button("Open folder").clicked() {
+                        open_in_explorer(folder);
+                    }
+                }
+            });
+        });
+    }
+
+    fn transfers(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("File transfers").strong());
+            let any_finished = snapshot.transfers.iter().any(|t| {
+                !matches!(t.state, TransferState::Preparing | TransferState::Running)
+            });
+            if any_finished && ui.small_button("Clear finished").clicked() {
+                self.node.send(Command::ClearTransfers);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Received files are saved in:").weak());
+            ui.label(RichText::new(snapshot.receive_dir.display().to_string()).weak());
+            if ui.small_button("Open").clicked() {
+                open_in_explorer(&snapshot.receive_dir);
+            }
+            if ui.small_button("Change...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Choose where received files are saved")
+                    .pick_folder()
+                {
+                    self.node.send(Command::SetReceiveDir { path });
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if snapshot.transfers.is_empty() {
+            ui.label(
+                RichText::new(
+                    "Nothing yet. Use \"Send files...\" on a paired PC, or drop files on this window.",
+                )
+                .weak(),
+            );
+        }
+        for transfer in &snapshot.transfers {
+            self.transfer_row(ui, transfer);
+            ui.add_space(4.0);
+        }
+    }
+
     fn add_by_address(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label("Not in the list? Add by IP:");
+            ui.label(RichText::new("Not in the list? Add by IP:").weak());
             ui.add(
                 egui::TextEdit::singleline(&mut self.add_address)
                     .desired_width(130.0)
@@ -264,44 +473,44 @@ impl eframe::App for App {
             .retain(|id, _| snapshot.peers.iter().any(|p| &p.id == id && !p.paired));
 
         egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("HomeLink");
-            ui.add_space(8.0);
-            self.this_device(
-                ui,
-                &snapshot.my_name,
-                &snapshot.my_id,
-                snapshot.pairing_code.as_deref(),
-            );
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                ui.heading("HomeLink");
+                ui.add_space(8.0);
+                self.this_device(
+                    ui,
+                    &snapshot.my_name,
+                    &snapshot.my_id,
+                    snapshot.pairing_code.as_deref(),
+                );
+                if let Some(notice) = &snapshot.notice {
+                    ui.add_space(4.0);
+                    ui.label(notice);
+                }
 
-            ui.add_space(12.0);
-            ui.label(RichText::new("Other PCs on this network").strong());
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .max_height((ui.available_height() - 70.0).max(80.0))
-                .show(ui, |ui| {
-                    if snapshot.peers.is_empty() {
-                        ui.label(
-                            RichText::new(
-                                "No other PCs found yet. Start HomeLink on the other PC; \
-                                 it will appear here by itself.",
-                            )
-                            .weak(),
-                        );
-                    }
-                    for peer in &snapshot.peers {
-                        self.device_row(ui, peer);
-                        ui.add_space(4.0);
-                    }
-                });
-
-            ui.add_space(8.0);
-            ui.separator();
-            self.add_by_address(ui);
-            if let Some(notice) = &snapshot.notice {
+                ui.add_space(12.0);
+                self.dropped_files(ui, &snapshot);
+                ui.label(RichText::new("Other PCs on this network").strong());
                 ui.add_space(4.0);
-                ui.label(notice);
-            }
+                if snapshot.peers.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No other PCs found yet. Start HomeLink on the other PC; \
+                             it will appear here by itself.",
+                        )
+                        .weak(),
+                    );
+                }
+                for peer in &snapshot.peers {
+                    self.device_row(ui, peer);
+                    ui.add_space(4.0);
+                }
+                self.add_by_address(ui);
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(4.0);
+                self.transfers(ui, &snapshot);
+            });
         });
     }
 }
@@ -321,5 +530,16 @@ mod tests {
             Some(SocketAddr::from(([192, 168, 1, 20], 5000)))
         );
         assert_eq!(parse_address("my-pc"), None);
+    }
+
+    #[test]
+    fn formats_sizes_and_times() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024 + 512 * 1024), "5.5 MB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.00 GB");
+        assert_eq!(human_time(42.2), "42 s");
+        assert_eq!(human_time(125.0), "2 min 5 s");
+        assert_eq!(human_time(3720.0), "1 h 2 min");
     }
 }

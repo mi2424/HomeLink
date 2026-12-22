@@ -19,6 +19,9 @@ Usage: homelink [options]
                       Pairing is turned off in this mode.
   --data-dir <path>   Where the device identity and paired devices are stored.
   --port <number>     Preferred TCP port (default 47801).
+  --send <id> <path>  Send a file or folder to a paired PC, then exit.
+                      <id> is that PC's 9-digit ID. Runs without a window.
+                      Repeat --send to send several items.
   --renderer <name>   How the window is drawn: auto (default), glow or wgpu.
                       auto uses glow (OpenGL) and switches to wgpu if that fails.
   --help              Show this text.
@@ -33,12 +36,15 @@ pub enum RendererChoice {
 
 struct Args {
     headless: bool,
+    /// Device ID and the paths to send to it, when started with --send.
+    send: Option<(String, Vec<PathBuf>)>,
     renderer: RendererChoice,
     options: NodeOptions,
 }
 
 fn parse_args() -> Result<Option<Args>> {
     let mut headless = false;
+    let mut send: Option<(String, Vec<PathBuf>)> = None;
     let mut renderer = RendererChoice::Auto;
     let mut options = NodeOptions::new(store::default_data_dir());
     let mut args = std::env::args().skip(1);
@@ -53,6 +59,23 @@ fn parse_args() -> Result<Option<Args>> {
                 let value = args.next().ok_or_else(|| anyhow!("--port needs a number"))?;
                 options.tcp_port = value.parse().with_context(|| format!("bad port: {value}"))?;
             }
+            "--send" => {
+                let id: String = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--send needs a device ID and a path"))?
+                    .chars()
+                    .filter(|c| c.is_ascii_digit())
+                    .collect();
+                let path = PathBuf::from(
+                    args.next().ok_or_else(|| anyhow!("--send needs a path after the ID"))?,
+                );
+                match &mut send {
+                    Some((first, paths)) if *first == id => paths.push(path),
+                    Some(_) => bail!("--send can only target one PC at a time"),
+                    None => send = Some((id, vec![path])),
+                }
+                headless = true;
+            }
             "--renderer" => {
                 renderer = match args.next().as_deref() {
                     Some("auto") => RendererChoice::Auto,
@@ -66,13 +89,13 @@ fn parse_args() -> Result<Option<Args>> {
         }
     }
     options.allow_pairing = !headless;
-    Ok(Some(Args { headless, renderer, options }))
+    Ok(Some(Args { headless, send, renderer, options }))
 }
 
 fn run(args: Args) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     if args.headless {
-        headless::run(runtime, args.options)
+        headless::run(runtime, args.options, args.send)
     } else {
         ui::run(runtime, args.options, args.renderer)
     }
