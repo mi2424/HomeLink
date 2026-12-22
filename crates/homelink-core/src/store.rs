@@ -25,6 +25,9 @@ pub struct Config {
     pub public_key: String,
     #[serde(default)]
     pub trusted: Vec<TrustedPeer>,
+    /// Where received files go. `None` means the default folder.
+    #[serde(default)]
+    pub receive_dir: Option<String>,
 }
 
 pub struct Store {
@@ -50,6 +53,7 @@ impl Store {
             private_key: util::to_hex(&private_key),
             public_key: util::to_hex(&public_key),
             trusted: Vec::new(),
+            receive_dir: None,
         };
         let store = Self { path, config };
         store.save()?;

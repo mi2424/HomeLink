@@ -7,6 +7,7 @@ edition = "2024"
 anyhow = "1.0.105"
 eframe = { version = "0.38.1", features = ["glow"] }
 homelink-core = { version = "0.1.0", path = "../homelink-core" }
+rfd = "0.18.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }

@@ -2,11 +2,14 @@
 //!
 //! Both sides prove ownership of their static key during the handshake, so
 //! after it finishes each side knows exactly which device it is talking to.
+//!
+//! After the handshake every Noise message carries one frame. The first
+//! plaintext byte says what it is: a control message (JSON) or raw file data.
 
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -14,10 +17,16 @@ use crate::proto::Msg;
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 /// Mixed into the handshake so only HomeLink peers of the same protocol can complete it.
-const PROLOGUE: &[u8] = b"homelink/1";
+const PROLOGUE: &[u8] = b"homelink/2";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-/// Largest plaintext that fits in one Noise message (65535 minus the 16-byte tag).
-pub const MAX_PLAINTEXT: usize = 65535 - 16;
+/// Largest Noise message, and the largest plaintext that fits in one (minus the 16-byte tag).
+const MAX_MESSAGE: usize = 65535;
+const MAX_PLAINTEXT: usize = MAX_MESSAGE - 16;
+/// Largest piece of file data in one frame (one byte goes to the frame kind).
+pub const MAX_DATA: usize = MAX_PLAINTEXT - 1;
+
+const KIND_MSG: u8 = 0;
+const KIND_DATA: u8 = 1;
 
 pub fn generate_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
     let builder = snow::Builder::new(NOISE_PARAMS.parse()?);
@@ -26,10 +35,16 @@ pub fn generate_keypair() -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 pub struct SecureStream {
-    stream: TcpStream,
+    /// Buffered so that reading many small frames does not cost a system call each.
+    stream: BufReader<TcpStream>,
     noise: snow::TransportState,
     remote_static: Vec<u8>,
     handshake_hash: Vec<u8>,
+    // Reused buffers, so a large transfer does not allocate per frame.
+    cipher: Vec<u8>,
+    plain: Vec<u8>,
+    out: Vec<u8>,
+    scratch: Vec<u8>,
 }
 
 async fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
@@ -72,7 +87,7 @@ impl SecureStream {
         } else {
             builder.build_responder()?
         };
-        let mut buf = vec![0u8; 65535];
+        let mut buf = vec![0u8; MAX_MESSAGE];
 
         // XX is three messages: initiator, responder, initiator.
         while !state.is_handshake_finished() {
@@ -81,7 +96,9 @@ impl SecureStream {
                 write_frame(&mut stream, &buf[..n]).await?;
             } else {
                 let frame = read_frame(&mut stream).await.context("peer closed during handshake")?;
-                state.read_message(&frame, &mut buf).context("handshake rejected")?;
+                state
+                    .read_message(&frame, &mut buf)
+                    .context("handshake rejected (is HomeLink the same version on both PCs?)")?;
             }
         }
 
@@ -91,7 +108,16 @@ impl SecureStream {
             .to_vec();
         let handshake_hash = state.get_handshake_hash().to_vec();
         let noise = state.into_transport_mode()?;
-        Ok(Self { stream, noise, remote_static, handshake_hash })
+        Ok(Self {
+            stream: BufReader::with_capacity(256 * 1024, stream),
+            noise,
+            remote_static,
+            handshake_hash,
+            cipher: Vec::new(),
+            plain: vec![0u8; MAX_MESSAGE],
+            out: Vec::new(),
+            scratch: Vec::with_capacity(MAX_PLAINTEXT),
+        })
     }
 
     /// The peer's static public key, proven by the handshake.
@@ -106,26 +132,87 @@ impl SecureStream {
     }
 
     pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        self.stream.peer_addr().ok()
+        self.stream.get_ref().peer_addr().ok()
+    }
+
+    /// Encrypts one frame into `out`, prefixed with its length.
+    fn seal(&mut self, kind: u8, payload: &[u8]) -> Result<()> {
+        if payload.len() > MAX_DATA {
+            bail!("frame too large");
+        }
+        self.scratch.clear();
+        self.scratch.push(kind);
+        self.scratch.extend_from_slice(payload);
+        let start = self.out.len();
+        self.out.resize(start + 2 + self.scratch.len() + 16, 0);
+        let n = self.noise.write_message(&self.scratch, &mut self.out[start + 2..])?;
+        self.out[start..start + 2].copy_from_slice(&(n as u16).to_be_bytes());
+        self.out.truncate(start + 2 + n);
+        Ok(())
+    }
+
+    async fn flush_out(&mut self) -> Result<()> {
+        self.stream.get_mut().write_all(&self.out).await?;
+        self.out.clear();
+        Ok(())
     }
 
     pub async fn send(&mut self, msg: &Msg) -> Result<()> {
-        let plain = serde_json::to_vec(msg)?;
-        if plain.len() > MAX_PLAINTEXT {
-            bail!("message too large");
-        }
-        let mut buf = vec![0u8; plain.len() + 16];
-        let n = self.noise.write_message(&plain, &mut buf)?;
-        write_frame(&mut self.stream, &buf[..n]).await
+        let json = serde_json::to_vec(msg)?;
+        self.out.clear();
+        self.seal(KIND_MSG, &json)?;
+        self.flush_out().await
     }
 
+    /// Sends file data of any length, split into frames and written in one go.
+    pub async fn send_data(&mut self, data: &[u8]) -> Result<()> {
+        self.out.clear();
+        for chunk in data.chunks(MAX_DATA) {
+            self.seal(KIND_DATA, chunk)?;
+        }
+        self.flush_out().await
+    }
+
+    /// Reads and decrypts one frame into `plain`; returns its length.
+    async fn read_plain(&mut self) -> Result<usize> {
+        let mut len = [0u8; 2];
+        self.stream.read_exact(&mut len).await?;
+        self.cipher.resize(u16::from_be_bytes(len) as usize, 0);
+        self.stream.read_exact(&mut self.cipher).await?;
+        let n = self
+            .noise
+            .read_message(&self.cipher, &mut self.plain)
+            .context("decryption failed")?;
+        if n == 0 {
+            bail!("empty frame");
+        }
+        Ok(n)
+    }
+
+    /// Reads the next frame. File data is appended to `sink` and `None` is
+    /// returned; a control message is returned as `Some`.
+    ///
     /// Not cancel-safe: dropping this future mid-read loses the stream position,
     /// so callers must close the connection if they give up on it.
+    pub async fn recv_into(&mut self, sink: &mut Vec<u8>) -> Result<Option<Msg>> {
+        let n = self.read_plain().await?;
+        match self.plain[0] {
+            KIND_DATA => {
+                sink.extend_from_slice(&self.plain[1..n]);
+                Ok(None)
+            }
+            KIND_MSG => Ok(Some(serde_json::from_slice(&self.plain[1..n])?)),
+            _ => bail!("unknown frame kind"),
+        }
+    }
+
+    /// Reads a control message; file data here is a protocol error.
     pub async fn recv(&mut self) -> Result<Msg> {
-        let frame = read_frame(&mut self.stream).await?;
-        let mut buf = vec![0u8; frame.len()];
-        let n = self.noise.read_message(&frame, &mut buf).context("decryption failed")?;
-        Ok(serde_json::from_slice(&buf[..n])?)
+        let n = self.read_plain().await?;
+        if self.plain[0] != KIND_MSG {
+            bail!("unexpected file data");
+        }
+        Ok(serde_json::from_slice(&self.plain[1..n])?)
     }
 
     pub async fn recv_timeout(&mut self, limit: Duration) -> Result<Msg> {

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use tokio::time::timeout;
 use crate::proto::{Beacon, Intent, Msg, APP_TAG, DEFAULT_TCP_PORT, DISCOVERY_PORT, PROTOCOL_VERSION};
 use crate::secure::SecureStream;
 use crate::store::Store;
-use crate::{discovery, pairing, util};
+use crate::{discovery, pairing, transfer, util};
 
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 /// A device is shown as offline after missing three beacons.
@@ -38,6 +39,8 @@ pub struct NodeOptions {
     /// When false this device never shows a pairing code and refuses pairing.
     /// Used for the unattended (headless) mode.
     pub allow_pairing: bool,
+    /// Overrides the stored receive folder (used by tests).
+    pub receive_dir: Option<PathBuf>,
 }
 
 impl NodeOptions {
@@ -47,6 +50,7 @@ impl NodeOptions {
             tcp_port: DEFAULT_TCP_PORT,
             discovery_port: DISCOVERY_PORT,
             allow_pairing: true,
+            receive_dir: None,
         }
     }
 }
@@ -81,6 +85,36 @@ pub struct Snapshot {
     pub peers: Vec<PeerView>,
     /// Latest status line for the user, e.g. the result of a pairing attempt.
     pub notice: Option<String>,
+    /// Newest first.
+    pub transfers: Vec<TransferView>,
+    pub receive_dir: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TransferState {
+    /// Listing the files to send.
+    Preparing,
+    Running,
+    /// Finished. `skipped` lists items that could not be read and were left out.
+    Done { skipped: Vec<String> },
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransferView {
+    pub id: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    /// True when this device is the receiver.
+    pub incoming: bool,
+    pub label: String,
+    pub total: u64,
+    pub done: u64,
+    pub bytes_per_sec: f64,
+    pub state: TransferState,
+    /// Where the files were saved (incoming transfers only).
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -93,6 +127,20 @@ pub enum Command {
     NewPairingCode,
     /// Contact a device by address when discovery cannot see it.
     AddByAddress { addr: SocketAddr },
+    /// Send files and folders to a paired device.
+    SendFiles { id: String, paths: Vec<PathBuf> },
+    CancelTransfer { id: u64 },
+    /// Remove finished, failed and cancelled transfers from the list.
+    ClearTransfers,
+    SetReceiveDir { path: PathBuf },
+}
+
+struct Transfer {
+    view: TransferView,
+    progress: Arc<transfer::Progress>,
+    /// For the speed estimate: bytes done and time at the previous tick.
+    last_done: u64,
+    last_tick: Instant,
 }
 
 struct Discovered {
@@ -114,6 +162,8 @@ struct Inner {
     pairing_code: Option<String>,
     pairing_fails: u32,
     notice: Option<String>,
+    transfers: Vec<Transfer>,
+    next_transfer_id: u64,
 }
 
 struct Shared {
@@ -123,6 +173,7 @@ struct Shared {
     my_id: String,
     tcp_port: u16,
     allow_pairing: bool,
+    receive_dir_override: Option<PathBuf>,
 }
 
 impl Shared {
@@ -147,6 +198,16 @@ impl Shared {
     fn save(&self, inner: &Inner) {
         if let Err(e) = inner.store.save() {
             tracing::error!("cannot save config: {e:#}");
+        }
+    }
+
+    fn receive_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.receive_dir_override {
+            return dir.clone();
+        }
+        match &self.lock().store.config.receive_dir {
+            Some(dir) => PathBuf::from(dir),
+            None => transfer::default_receive_dir(),
         }
     }
 
@@ -222,6 +283,23 @@ impl NodeHandle {
                 .cmp(&(!b.paired, !b.online, b.name.to_lowercase(), &b.id))
         });
 
+        let transfers = inner
+            .transfers
+            .iter()
+            .rev()
+            .map(|t| {
+                let mut view = t.view.clone();
+                view.done = t.progress.done.load(Ordering::Relaxed);
+                view.total = t.progress.total.load(Ordering::Relaxed);
+                view
+            })
+            .collect();
+        let receive_dir = match (&self.shared.receive_dir_override, &inner.store.config.receive_dir) {
+            (Some(dir), _) => dir.clone(),
+            (None, Some(dir)) => PathBuf::from(dir),
+            (None, None) => transfer::default_receive_dir(),
+        };
+
         Snapshot {
             my_id: self.shared.my_id.clone(),
             my_name: inner.store.config.name.clone(),
@@ -229,6 +307,8 @@ impl NodeHandle {
             pairing_code: inner.pairing_code.clone(),
             peers,
             notice: inner.notice.clone(),
+            transfers,
+            receive_dir,
         }
     }
 }
@@ -256,12 +336,15 @@ pub async fn start(options: NodeOptions, notify: Notify) -> Result<NodeHandle> {
             pairing_code: options.allow_pairing.then(pairing::new_code),
             pairing_fails: 0,
             notice: None,
+            transfers: Vec::new(),
+            next_transfer_id: 1,
         }),
         notify,
         private_key,
         my_id,
         tcp_port,
         allow_pairing: options.allow_pairing,
+        receive_dir_override: options.receive_dir,
     });
     tracing::info!(id = %shared.my_id, tcp_port, "node started");
 
@@ -324,6 +407,28 @@ async fn discovery_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>) {
 async fn tick_loop(shared: Arc<Shared>) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
+        {
+            let mut inner = shared.lock();
+            let now = Instant::now();
+            for t in inner.transfers.iter_mut() {
+                if t.view.state != TransferState::Running {
+                    continue;
+                }
+                let done = t.progress.done.load(Ordering::Relaxed);
+                let seconds = now.duration_since(t.last_tick).as_secs_f64();
+                if seconds > 0.0 {
+                    let latest = done.saturating_sub(t.last_done) as f64 / seconds;
+                    // Smoothed, so the number on screen does not jump around.
+                    t.view.bytes_per_sec = if t.view.bytes_per_sec == 0.0 {
+                        latest
+                    } else {
+                        0.6 * t.view.bytes_per_sec + 0.4 * latest
+                    };
+                }
+                t.last_done = done;
+                t.last_tick = now;
+            }
+        }
         shared.changed();
     }
 }
@@ -387,6 +492,31 @@ async fn handle_incoming(shared: Arc<Shared>, stream: TcpStream) -> Result<()> {
             }
             shared.changed();
             result?;
+        }
+        Intent::Transfer => {
+            let trusted = shared.lock().store.trusted_by_key(&their_key).is_some();
+            if !trusted {
+                stream.send(&Msg::Reject { reason: "this device is not paired".into() }).await?;
+                bail!("unpaired device {their_id} tried to send files");
+            }
+            stream.send(&Msg::HelloAck { name: shared.my_name() }).await?;
+            let (label, bytes) = match stream.recv_timeout(REPLY_TIMEOUT).await? {
+                Msg::TransferStart { label, bytes, .. } => (label, bytes),
+                _ => bail!("expected the start of a transfer"),
+            };
+            let folder = shared.receive_dir();
+            let (transfer_id, progress) = add_transfer(
+                &shared,
+                &their_id,
+                &their_name,
+                true,
+                label,
+                Some(folder.clone()),
+                TransferState::Running,
+            );
+            progress.total.store(bytes, Ordering::Relaxed);
+            let result = transfer::receive(&mut stream, &folder, &progress).await;
+            finish_transfer(&shared, transfer_id, result.map(|()| Vec::new()));
         }
         Intent::Pair => {
             let code = shared.lock().pairing_code.clone();
@@ -492,6 +622,27 @@ async fn command_loop(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver
                     let mut inner = shared.lock();
                     inner.pairing_code = Some(pairing::new_code());
                     inner.pairing_fails = 0;
+                }
+                shared.changed();
+            }
+            Command::SendFiles { id, paths } => start_send(&shared, id, paths),
+            Command::CancelTransfer { id } => {
+                let inner = shared.lock();
+                if let Some(t) = inner.transfers.iter().find(|t| t.view.id == id) {
+                    t.progress.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Command::ClearTransfers => {
+                shared.lock().transfers.retain(|t| {
+                    matches!(t.view.state, TransferState::Preparing | TransferState::Running)
+                });
+                shared.changed();
+            }
+            Command::SetReceiveDir { path } => {
+                {
+                    let mut inner = shared.lock();
+                    inner.store.config.receive_dir = Some(path.to_string_lossy().into_owned());
+                    shared.save(&inner);
                 }
                 shared.changed();
             }
@@ -642,4 +793,122 @@ async fn run_session(shared: &Shared, id: &str, cancel: &tokio::sync::Notify) ->
             }
         }
     }
+}
+
+fn add_transfer(
+    shared: &Shared,
+    peer_id: &str,
+    peer_name: &str,
+    incoming: bool,
+    label: String,
+    folder: Option<PathBuf>,
+    state: TransferState,
+) -> (u64, Arc<transfer::Progress>) {
+    let progress = Arc::new(transfer::Progress::default());
+    let id = {
+        let mut inner = shared.lock();
+        let id = inner.next_transfer_id;
+        inner.next_transfer_id += 1;
+        inner.transfers.push(Transfer {
+            view: TransferView {
+                id,
+                peer_id: peer_id.to_string(),
+                peer_name: peer_name.to_string(),
+                incoming,
+                label,
+                total: 0,
+                done: 0,
+                bytes_per_sec: 0.0,
+                state,
+                folder,
+            },
+            progress: progress.clone(),
+            last_done: 0,
+            last_tick: Instant::now(),
+        });
+        id
+    };
+    shared.changed();
+    (id, progress)
+}
+
+fn set_transfer_state(shared: &Shared, id: u64, state: TransferState) {
+    if let Some(t) = shared.lock().transfers.iter_mut().find(|t| t.view.id == id) {
+        t.view.state = state;
+        t.last_tick = Instant::now();
+    }
+    shared.changed();
+}
+
+fn finish_transfer(shared: &Shared, id: u64, result: Result<Vec<String>>) {
+    let cancelled = shared
+        .lock()
+        .transfers
+        .iter()
+        .find(|t| t.view.id == id)
+        .is_some_and(|t| t.progress.cancel.load(Ordering::Relaxed));
+    let state = match result {
+        Ok(skipped) => TransferState::Done { skipped },
+        Err(_) if cancelled => TransferState::Cancelled,
+        Err(e) => {
+            tracing::warn!("transfer {id} failed: {e:#}");
+            TransferState::Failed(format!("{e:#}"))
+        }
+    };
+    set_transfer_state(shared, id, state);
+}
+
+fn start_send(shared: &Arc<Shared>, id: String, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let peer_name = {
+        let inner = shared.lock();
+        inner.store.trusted_by_id(&id).map(|t| t.name.clone()).unwrap_or_else(|| id.clone())
+    };
+    let label = transfer::label_for(&paths);
+    let (transfer_id, progress) = add_transfer(
+        shared,
+        &id,
+        &peer_name,
+        false,
+        label.clone(),
+        None,
+        TransferState::Preparing,
+    );
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let result = run_send(&shared, &id, paths, &label, transfer_id, &progress).await;
+        finish_transfer(&shared, transfer_id, result);
+    });
+}
+
+async fn run_send(
+    shared: &Shared,
+    id: &str,
+    paths: Vec<PathBuf>,
+    label: &str,
+    transfer_id: u64,
+    progress: &transfer::Progress,
+) -> Result<Vec<String>> {
+    let expected_key = {
+        let inner = shared.lock();
+        let trusted = inner.store.trusted_by_id(id).ok_or_else(|| anyhow!("device is not paired"))?;
+        util::from_hex(&trusted.public_key)?
+    };
+    // Walking a big folder reads the disk, so it runs off the async threads.
+    let plan = tokio::task::spawn_blocking(move || transfer::scan(&paths)).await?;
+    if plan.entries.is_empty() {
+        bail!("nothing to send: {}", plan.skipped.join(", "));
+    }
+    progress.total.store(plan.total_bytes, Ordering::Relaxed);
+    set_transfer_state(shared, transfer_id, TransferState::Running);
+
+    let addr = address_of(shared, id).ok_or_else(|| anyhow!("device address is not known"))?;
+    let mut stream = open(shared, addr).await?;
+    if stream.remote_static() != expected_key.as_slice() {
+        bail!("the device at that address is not the paired one");
+    }
+    hello(shared, &mut stream, Intent::Transfer).await?;
+    transfer::send(&mut stream, plan, label, progress).await
 }

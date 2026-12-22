@@ -4,10 +4,24 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Result;
-use homelink_core::{node, util, NodeOptions, SessionState, Snapshot};
+use std::path::PathBuf;
+
+use anyhow::{anyhow, bail, Result};
+use homelink_core::{Command, NodeHandle};
+use homelink_core::{node, util, NodeOptions, SessionState, Snapshot, TransferState};
 
 fn describe(snapshot: &Snapshot) -> String {
+    let devices = describe_devices(snapshot);
+    let running = snapshot
+        .transfers
+        .iter()
+        .filter(|t| matches!(t.state, TransferState::Preparing | TransferState::Running))
+        .count();
+    let finished = snapshot.transfers.len() - running;
+    format!("{devices} | transfers: {running} running, {finished} finished")
+}
+
+fn describe_devices(snapshot: &Snapshot) -> String {
     if snapshot.peers.is_empty() {
         return "no other devices".to_string();
     }
@@ -29,9 +43,57 @@ fn describe(snapshot: &Snapshot) -> String {
         .join("; ")
 }
 
-pub fn run(runtime: tokio::runtime::Runtime, options: NodeOptions) -> Result<()> {
+/// Sends the paths to one paired device and returns when the transfer ends.
+async fn send_and_exit(node: &NodeHandle, id: String, paths: Vec<PathBuf>) -> Result<()> {
+    // Give discovery a moment to learn where the device is.
+    let mut waited = 0;
+    loop {
+        let snapshot = node.snapshot();
+        match snapshot.peers.iter().find(|p| p.id == id) {
+            Some(peer) if !peer.paired => bail!("{} is not paired with this PC", peer.name),
+            Some(peer) if peer.addr.is_some() => break,
+            _ if waited >= 15 => bail!("device {} was not found on the network", util::format_id(&id)),
+            _ => {}
+        }
+        waited += 1;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    node.send(Command::SendFiles { id, paths });
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let snapshot = node.snapshot();
+        let Some(t) = snapshot.transfers.first() else { continue };
+        match &t.state {
+            TransferState::Preparing => println!("looking at the files..."),
+            TransferState::Running => println!(
+                "{} of {} MB, {:.0} MB/s",
+                t.done / 1024 / 1024,
+                t.total / 1024 / 1024,
+                t.bytes_per_sec / 1024.0 / 1024.0
+            ),
+            TransferState::Done { skipped } => {
+                println!("finished: {} MB sent to {}", t.total / 1024 / 1024, t.peer_name);
+                for item in skipped {
+                    println!("left out: {item}");
+                }
+                return Ok(());
+            }
+            TransferState::Failed(reason) => return Err(anyhow!("transfer failed: {reason}")),
+            TransferState::Cancelled => bail!("transfer was cancelled"),
+        }
+    }
+}
+
+pub fn run(
+    runtime: tokio::runtime::Runtime,
+    options: NodeOptions,
+    send: Option<(String, Vec<PathBuf>)>,
+) -> Result<()> {
     runtime.block_on(async move {
         let node = node::start(options, Arc::new(|| {})).await?;
+        if let Some((id, paths)) = send {
+            return send_and_exit(&node, id, paths).await;
+        }
         let first = node.snapshot();
         println!(
             "HomeLink running without a window. Name: {}  ID: {}  Port: {}",
