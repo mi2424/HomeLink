@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_TAG: &str = "homelink";
 /// Raised whenever devices of different versions could no longer talk to each other.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const DISCOVERY_PORT: u16 = 47800;
 pub const DEFAULT_TCP_PORT: u16 = 47801;
 
@@ -30,6 +30,8 @@ pub enum Intent {
     Session,
     /// Send files; allowed only for paired devices. One connection per transfer.
     Transfer,
+    /// View and control this device's screen; allowed only for paired devices.
+    Screen,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -62,4 +64,24 @@ pub enum Msg {
     TransferDone,
     /// The sender is stopping the transfer.
     Cancel,
+
+    // Screen sharing. Video flows from the shared PC to the viewer, input the other way.
+    /// Sent before the first frame and again whenever the picture size changes.
+    ScreenStart { width: u32, height: u32, fps: u32, encoder: String },
+    /// One H.264 frame of `len` bytes follows as data frames.
+    Frame { len: u32, key: bool, ts: u64 },
+    /// The shape of the mouse pointer on the shared PC.
+    Cursor { kind: String },
+    /// The screen cannot be captured right now; the shared PC keeps trying.
+    ScreenUnavailable { reason: String },
+    /// Viewer: the decoder lost track and needs a frame that stands on its own.
+    KeyframeRequest,
+    /// Mouse position on the shared screen, 0.0 to 1.0 on each axis.
+    MouseMove { x: f32, y: f32 },
+    /// 0 = left, 1 = right, 2 = middle.
+    MouseButton { button: u8, down: bool },
+    /// In wheel notches; positive `dy` scrolls up.
+    MouseWheel { dx: f32, dy: f32 },
+    /// A physical key by hardware scan code.
+    Key { scan: u16, extended: bool, down: bool },
 }

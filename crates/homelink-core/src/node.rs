@@ -16,7 +16,8 @@ use tokio::time::timeout;
 use crate::proto::{Beacon, Intent, Msg, APP_TAG, DEFAULT_TCP_PORT, DISCOVERY_PORT, PROTOCOL_VERSION};
 use crate::secure::SecureStream;
 use crate::store::Store;
-use crate::{discovery, pairing, transfer, util};
+use crate::screen::{ScreenView, ViewStatus};
+use crate::{discovery, pairing, screen, transfer, util};
 
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 /// A device is shown as offline after missing three beacons.
@@ -41,6 +42,8 @@ pub struct NodeOptions {
     pub allow_pairing: bool,
     /// Overrides the stored receive folder (used by tests).
     pub receive_dir: Option<PathBuf>,
+    /// Whether a viewer of this PC's screen may also use its mouse and keyboard.
+    pub allow_remote_input: bool,
 }
 
 impl NodeOptions {
@@ -51,6 +54,7 @@ impl NodeOptions {
             discovery_port: DISCOVERY_PORT,
             allow_pairing: true,
             receive_dir: None,
+            allow_remote_input: true,
         }
     }
 }
@@ -88,6 +92,11 @@ pub struct Snapshot {
     /// Newest first.
     pub transfers: Vec<TransferView>,
     pub receive_dir: PathBuf,
+    /// The screen this device is viewing, if any. Stays after it ends so the
+    /// reason can be shown, until `CloseScreen`.
+    pub screen: Option<ScreenView>,
+    /// Name of the device that is viewing this PC's screen right now.
+    pub shared_with: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -133,6 +142,12 @@ pub enum Command {
     /// Remove finished, failed and cancelled transfers from the list.
     ClearTransfers,
     SetReceiveDir { path: PathBuf },
+    /// View and control the screen of a paired device.
+    ViewScreen { id: String },
+    /// Stop viewing and forget the view.
+    CloseScreen,
+    /// Stop the device that is viewing this PC's screen.
+    StopSharing,
 }
 
 struct Transfer {
@@ -164,6 +179,8 @@ struct Inner {
     notice: Option<String>,
     transfers: Vec<Transfer>,
     next_transfer_id: u64,
+    viewing: Option<(ScreenView, Arc<tokio::sync::Notify>)>,
+    sharing: Option<(String, Arc<tokio::sync::Notify>)>,
 }
 
 struct Shared {
@@ -173,6 +190,7 @@ struct Shared {
     my_id: String,
     tcp_port: u16,
     allow_pairing: bool,
+    allow_remote_input: bool,
     receive_dir_override: Option<PathBuf>,
 }
 
@@ -309,6 +327,8 @@ impl NodeHandle {
             notice: inner.notice.clone(),
             transfers,
             receive_dir,
+            screen: inner.viewing.as_ref().map(|(view, _)| view.clone()),
+            shared_with: inner.sharing.as_ref().map(|(name, _)| name.clone()),
         }
     }
 }
@@ -338,12 +358,15 @@ pub async fn start(options: NodeOptions, notify: Notify) -> Result<NodeHandle> {
             notice: None,
             transfers: Vec::new(),
             next_transfer_id: 1,
+            viewing: None,
+            sharing: None,
         }),
         notify,
         private_key,
         my_id,
         tcp_port,
         allow_pairing: options.allow_pairing,
+        allow_remote_input: options.allow_remote_input,
         receive_dir_override: options.receive_dir,
     });
     tracing::info!(id = %shared.my_id, tcp_port, "node started");
@@ -518,6 +541,35 @@ async fn handle_incoming(shared: Arc<Shared>, stream: TcpStream) -> Result<()> {
             let result = transfer::receive(&mut stream, &folder, &progress).await;
             finish_transfer(&shared, transfer_id, result.map(|()| Vec::new()));
         }
+        Intent::Screen => {
+            let stop = Arc::new(tokio::sync::Notify::new());
+            let refusal = {
+                let mut inner = shared.lock();
+                if inner.store.trusted_by_key(&their_key).is_none() {
+                    Some("this device is not paired")
+                } else if inner.sharing.is_some() {
+                    Some("another device is already viewing that screen")
+                } else {
+                    inner.sharing = Some((their_name.clone(), stop.clone()));
+                    None
+                }
+            };
+            if let Some(reason) = refusal {
+                stream.send(&Msg::Reject { reason: reason.into() }).await?;
+                bail!("screen request from {their_id} refused: {reason}");
+            }
+            shared.set_notice(format!("{their_name} is viewing this screen."));
+            tracing::info!(peer = %their_id, "screen sharing started");
+            let result = async {
+                stream.send(&Msg::HelloAck { name: shared.my_name() }).await?;
+                screen::serve(stream, shared.allow_remote_input, stop).await
+            }
+            .await;
+            shared.lock().sharing = None;
+            shared.set_notice(format!("{their_name} stopped viewing this screen."));
+            tracing::info!(peer = %their_id, "screen sharing ended");
+            return result;
+        }
         Intent::Pair => {
             let code = shared.lock().pairing_code.clone();
             let Some(code) = code.filter(|_| shared.allow_pairing) else {
@@ -646,6 +698,18 @@ async fn command_loop(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver
                 }
                 shared.changed();
             }
+            Command::ViewScreen { id } => start_view(&shared, id),
+            Command::CloseScreen => {
+                if let Some((_, cancel)) = shared.lock().viewing.take() {
+                    cancel.notify_one();
+                }
+                shared.changed();
+            }
+            Command::StopSharing => {
+                if let Some((_, stop)) = &shared.lock().sharing {
+                    stop.notify_one();
+                }
+            }
             Command::AddByAddress { addr } => {
                 let shared = shared.clone();
                 tokio::spawn(async move {
@@ -724,6 +788,61 @@ async fn pair_with(shared: &Shared, id: &str, code: &str) -> Result<String> {
     inner.store.upsert_trusted(&their_key, &name, Some(addr.to_string()));
     shared.save(&inner);
     Ok(name)
+}
+
+fn start_view(shared: &Arc<Shared>, id: String) {
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    let (view, outgoing) = {
+        let mut inner = shared.lock();
+        let name = inner.store.trusted_by_id(&id).map(|t| t.name.clone()).unwrap_or_else(|| id.clone());
+        let (view, outgoing) = ScreenView::new(id.clone(), name);
+        // Only one screen is viewed at a time.
+        if let Some((_, old)) = inner.viewing.replace((view.clone(), cancel.clone())) {
+            old.notify_one();
+        }
+        (view, outgoing)
+    };
+    shared.changed();
+
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let (mut stream, _) = open_trusted(&shared, &id).await?;
+            hello(&shared, &mut stream, Intent::Screen).await?;
+            screen::view(stream, view.clone(), outgoing, shared.notify.clone(), cancel).await
+        }
+        .await;
+        if let Err(e) = &result {
+            tracing::warn!("viewing {id} ended: {e:#}");
+        }
+        view.set_status(ViewStatus::Ended(result.err().map(|e| e.to_string())));
+        shared.changed();
+    });
+}
+
+/// Connects to a paired device and checks that the paired key answered.
+async fn open_trusted(shared: &Shared, id: &str) -> Result<(SecureStream, SocketAddr)> {
+    let expected_key = {
+        let inner = shared.lock();
+        let trusted = inner.store.trusted_by_id(id).ok_or_else(|| anyhow!("device is not paired"))?;
+        util::from_hex(&trusted.public_key)?
+    };
+    // Right after start-up the device may not have been heard from yet.
+    let mut addr = address_of(shared, id);
+    for _ in 0..40 {
+        if addr.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        addr = address_of(shared, id);
+    }
+    let addr = addr.ok_or_else(|| anyhow!("that PC was not found on the network"))?;
+    let stream = open(shared, addr).await?;
+    // The handshake proved which key is on the other end; it must be the paired one.
+    if stream.remote_static() != expected_key.as_slice() {
+        bail!("the device at that address is not the paired one");
+    }
+    Ok((stream, addr))
 }
 
 fn start_session(shared: &Arc<Shared>, id: String) {

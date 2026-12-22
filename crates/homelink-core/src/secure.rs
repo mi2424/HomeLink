@@ -6,10 +6,13 @@
 //! After the handshake every Noise message carries one frame. The first
 //! plaintext byte says what it is: a control message (JSON) or raw file data.
 
+use std::io::Cursor;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, Chain};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
@@ -17,7 +20,7 @@ use crate::proto::Msg;
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 /// Mixed into the handshake so only HomeLink peers of the same protocol can complete it.
-const PROLOGUE: &[u8] = b"homelink/2";
+const PROLOGUE: &[u8] = b"homelink/3";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest Noise message, and the largest plaintext that fits in one (minus the 16-byte tag).
 const MAX_MESSAGE: usize = 65535;
@@ -217,5 +220,121 @@ impl SecureStream {
 
     pub async fn recv_timeout(&mut self, limit: Duration) -> Result<Msg> {
         timeout(limit, self.recv()).await.map_err(|_| anyhow!("peer did not answer in time"))?
+    }
+
+    /// Splits the channel so one task can read while another writes, as
+    /// screen sharing needs (video one way, mouse and keyboard the other).
+    pub fn split(self) -> (SecureReader, SecureWriter) {
+        // Bytes already read from the socket but not yet used must not be lost.
+        let buffered = self.stream.buffer().to_vec();
+        let (read, write) = self.stream.into_inner().into_split();
+        let noise = Arc::new(Mutex::new(self.noise));
+        (
+            SecureReader {
+                stream: BufReader::with_capacity(256 * 1024, Cursor::new(buffered).chain(read)),
+                noise: noise.clone(),
+                cipher: self.cipher,
+                plain: self.plain,
+            },
+            SecureWriter { stream: write, noise, out: self.out, scratch: self.scratch },
+        )
+    }
+}
+
+// The two halves share the cipher state. Each direction has its own counter
+// inside it, and the lock is only held while one frame is encrypted or
+// decrypted, never across a network wait.
+type SharedNoise = Arc<Mutex<snow::TransportState>>;
+
+pub struct SecureReader {
+    stream: BufReader<Chain<Cursor<Vec<u8>>, OwnedReadHalf>>,
+    noise: SharedNoise,
+    cipher: Vec<u8>,
+    plain: Vec<u8>,
+}
+
+impl SecureReader {
+    async fn read_plain(&mut self) -> Result<usize> {
+        let mut len = [0u8; 2];
+        self.stream.read_exact(&mut len).await?;
+        self.cipher.resize(u16::from_be_bytes(len) as usize, 0);
+        self.stream.read_exact(&mut self.cipher).await?;
+        let n = self
+            .noise
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_message(&self.cipher, &mut self.plain)
+            .context("decryption failed")?;
+        if n == 0 {
+            bail!("empty frame");
+        }
+        Ok(n)
+    }
+
+    /// Reads the next frame. Data is appended to `sink` and `None` is
+    /// returned; a control message is returned as `Some`. Not cancel-safe.
+    pub async fn recv_into(&mut self, sink: &mut Vec<u8>) -> Result<Option<Msg>> {
+        let n = self.read_plain().await?;
+        match self.plain[0] {
+            KIND_DATA => {
+                sink.extend_from_slice(&self.plain[1..n]);
+                Ok(None)
+            }
+            KIND_MSG => Ok(Some(serde_json::from_slice(&self.plain[1..n])?)),
+            _ => bail!("unknown frame kind"),
+        }
+    }
+
+    /// Reads a control message; data here is a protocol error.
+    pub async fn recv(&mut self) -> Result<Msg> {
+        let n = self.read_plain().await?;
+        if self.plain[0] != KIND_MSG {
+            bail!("unexpected data");
+        }
+        Ok(serde_json::from_slice(&self.plain[1..n])?)
+    }
+}
+
+pub struct SecureWriter {
+    stream: OwnedWriteHalf,
+    noise: SharedNoise,
+    out: Vec<u8>,
+    scratch: Vec<u8>,
+}
+
+impl SecureWriter {
+    fn seal(&mut self, kind: u8, payload: &[u8]) -> Result<()> {
+        if payload.len() > MAX_DATA {
+            bail!("frame too large");
+        }
+        self.scratch.clear();
+        self.scratch.push(kind);
+        self.scratch.extend_from_slice(payload);
+        let start = self.out.len();
+        self.out.resize(start + 2 + self.scratch.len() + 16, 0);
+        let n = self
+            .noise
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_message(&self.scratch, &mut self.out[start + 2..])?;
+        self.out[start..start + 2].copy_from_slice(&(n as u16).to_be_bytes());
+        self.out.truncate(start + 2 + n);
+        Ok(())
+    }
+
+    pub async fn send(&mut self, msg: &Msg) -> Result<()> {
+        self.send_with_data(msg, &[]).await
+    }
+
+    /// Sends a control message followed by its data, in a single write.
+    pub async fn send_with_data(&mut self, msg: &Msg, data: &[u8]) -> Result<()> {
+        let json = serde_json::to_vec(msg)?;
+        self.out.clear();
+        self.seal(KIND_MSG, &json)?;
+        for chunk in data.chunks(MAX_DATA) {
+            self.seal(KIND_DATA, chunk)?;
+        }
+        self.stream.write_all(&self.out).await?;
+        Ok(())
     }
 }
