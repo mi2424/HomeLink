@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod node;
 pub mod pairing;
 pub mod proto;
+pub mod screen;
 pub mod secure;
 pub mod store;
 pub mod transfer;

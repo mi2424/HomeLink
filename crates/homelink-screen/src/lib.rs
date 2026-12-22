@@ -4,6 +4,9 @@ pub mod capture;
 pub mod convert;
 pub mod decoder;
 pub mod encoder;
+pub mod host;
+pub mod input;
+pub mod keyhook;
 pub mod mf;
 pub mod selftest;
 

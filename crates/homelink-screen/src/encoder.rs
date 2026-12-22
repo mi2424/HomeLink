@@ -112,7 +112,14 @@ impl Encoder {
     /// Opens the best working encoder for this PC.
     pub fn open_best(config: EncoderConfig) -> Result<Self> {
         mf::startup()?;
-        let hardware = candidates(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER);
+        // HOMELINK_ENCODER=software skips the graphics card's encoders, for
+        // testing the fallback or working around a bad driver.
+        let software_only = std::env::var("HOMELINK_ENCODER").is_ok_and(|v| v.eq_ignore_ascii_case("software"));
+        let hardware = if software_only {
+            Vec::new()
+        } else {
+            candidates(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)
+        };
         let software = candidates(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
         let mut problems = Vec::new();
         for (activate, is_hardware) in hardware.iter().map(|a| (a, true)).chain(software.iter().map(|a| (a, false))) {

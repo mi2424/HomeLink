@@ -14,16 +14,27 @@ use homelink_core::{
     TransferView,
 };
 
+use crate::viewer::Viewer;
 use crate::{report, RendererChoice};
 
 const GREEN: Color32 = Color32::from_rgb(46, 160, 67);
 const GRAY: Color32 = Color32::from_rgb(130, 130, 130);
 const RED: Color32 = Color32::from_rgb(218, 54, 51);
 
+/// What the window does about remote screens when it opens.
+#[derive(Default)]
+pub struct StartView {
+    /// View this device's screen straight away.
+    pub id: Option<String>,
+    /// Open remote screens with mouse and keyboard control switched off.
+    pub watch_only: bool,
+}
+
 pub fn run(
     runtime: tokio::runtime::Runtime,
     options: NodeOptions,
     choice: RendererChoice,
+    start: StartView,
 ) -> Result<()> {
     // OpenGL is the default: the Vulkan driver of some Intel graphics chips
     // crashes the whole process inside wgpu, which no error handling can catch.
@@ -60,6 +71,9 @@ pub fn run(
             let ctx = cc.egui_ctx.clone();
             let node = runtime
                 .block_on(node::start(options, Arc::new(move || ctx.request_repaint())))?;
+            if let Some(id) = start.id {
+                node.send(Command::ViewScreen { id });
+            }
             Ok(Box::new(App {
                 first_frame: true,
                 node,
@@ -69,6 +83,8 @@ pub fn run(
                 add_address: String::new(),
                 add_error: None,
                 dropped: Vec::new(),
+                viewer: None,
+                watch_only: start.watch_only,
             }))
         }),
     );
@@ -96,6 +112,9 @@ struct App {
     add_error: Option<String>,
     /// Files dropped on the window, waiting for the user to pick a device.
     dropped: Vec<PathBuf>,
+    /// The remote screen view, while one is open.
+    viewer: Option<Viewer>,
+    watch_only: bool,
 }
 
 /// Accepts "192.168.1.20" (default port) or "192.168.1.20:47801".
@@ -237,6 +256,9 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 if peer.paired {
                     let reachable = peer.addr.is_some();
+                    if ui.add_enabled(reachable, egui::Button::new("View screen")).clicked() {
+                        self.node.send(Command::ViewScreen { id: peer.id.clone() });
+                    }
                     if ui.add_enabled(reachable, egui::Button::new("Send files...")).clicked() {
                         if let Some(paths) =
                             rfd::FileDialog::new().set_title("Choose files to send").pick_files()
@@ -472,6 +494,26 @@ impl eframe::App for App {
         self.pair_codes
             .retain(|id, _| snapshot.peers.iter().any(|p| &p.id == id && !p.paired));
 
+        // A remote screen takes over the whole window while it is open.
+        let ctx = ui.ctx().clone();
+        match &snapshot.screen {
+            Some(view) => {
+                if self.viewer.as_ref().is_some_and(|v| !v.is_for(view)) {
+                    if let Some(mut old) = self.viewer.take() {
+                        old.close(&ctx);
+                    }
+                }
+                let viewer = self.viewer.get_or_insert_with(|| Viewer::new(view, &ctx, !self.watch_only));
+                egui::CentralPanel::default().show(ui, |ui| viewer.show(ui, &self.node, view));
+                return;
+            }
+            None => {
+                if let Some(mut old) = self.viewer.take() {
+                    old.close(&ctx);
+                }
+            }
+        }
+
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.heading("HomeLink");
@@ -482,7 +524,20 @@ impl eframe::App for App {
                     &snapshot.my_id,
                     snapshot.pairing_code.as_deref(),
                 );
-                if let Some(notice) = &snapshot.notice {
+                if let Some(name) = &snapshot.shared_with {
+                    ui.add_space(4.0);
+                    group(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            status_dot(ui, RED);
+                            ui.label(
+                                RichText::new(format!("{name} is viewing this screen")).strong(),
+                            );
+                            if ui.button("Stop").clicked() {
+                                self.node.send(Command::StopSharing);
+                            }
+                        });
+                    });
+                } else if let Some(notice) = &snapshot.notice {
                     ui.add_space(4.0);
                     ui.label(notice);
                 }
