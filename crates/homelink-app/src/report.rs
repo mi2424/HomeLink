@@ -40,9 +40,9 @@ impl Write for Tee {
     }
 }
 
-fn open_log(data_dir: &Path) -> Option<File> {
+fn open_log(data_dir: &Path, name: &str) -> Option<File> {
     std::fs::create_dir_all(data_dir).ok()?;
-    let path = data_dir.join(LOG_NAME);
+    let path = data_dir.join(name);
     let too_big = std::fs::metadata(&path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false);
     let file = OpenOptions::new()
         .create(true)
@@ -56,7 +56,12 @@ fn open_log(data_dir: &Path) -> Option<File> {
 }
 
 pub fn init(data_dir: &Path, show_dialogs: bool) {
-    let file = open_log(data_dir);
+    init_named(data_dir, LOG_NAME, show_dialogs);
+}
+
+/// Like `init`, with the log in a file of another name.
+pub fn init_named(data_dir: &Path, log_name: &str, show_dialogs: bool) {
+    let file = open_log(data_dir, log_name);
     let filter = tracing_subscriber::EnvFilter::try_from_env("HOMELINK_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     tracing_subscriber::fmt()
@@ -110,6 +115,11 @@ pub fn restart_with_other_renderer() -> bool {
 }
 
 /// Logs the error and, for the windowed app, shows it in a message box.
+/// Tells the user something that is not an error.
+pub fn info(message: &str) {
+    message_box_with(message, false);
+}
+
 pub fn fatal(message: &str, show_dialog: bool) {
     tracing::error!("fatal: {message}");
     eprintln!("HomeLink error: {message}");
@@ -123,17 +133,24 @@ pub fn fatal(message: &str, show_dialog: bool) {
     message_box(&text);
 }
 
-#[cfg(windows)]
 fn message_box(text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    message_box_with(text, true);
+}
+
+#[cfg(windows)]
+fn message_box_with(text: &str, error: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
+    };
+    let icon = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let text = wide(text);
     let title = wide("HomeLink");
     // SAFETY: both pointers are NUL-terminated UTF-16 buffers that outlive the call.
     unsafe {
-        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | icon);
     }
 }
 
 #[cfg(not(windows))]
-fn message_box(_text: &str) {}
+fn message_box_with(_text: &str, _error: bool) {}

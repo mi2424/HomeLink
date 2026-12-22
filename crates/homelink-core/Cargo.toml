@@ -16,3 +16,4 @@ socket2 = "0.6.7"
 spake2 = "0.4.0"
 tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "sync", "time", "io-util", "macros", "fs"] }
 tracing = "0.1.45"
+windows-sys = { version = "0.101", features = ["Win32_NetworkManagement_IpHelper", "Win32_Foundation"] }

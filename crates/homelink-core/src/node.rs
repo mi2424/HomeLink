@@ -17,7 +17,7 @@ use crate::proto::{Beacon, Intent, Msg, APP_TAG, DEFAULT_TCP_PORT, DISCOVERY_POR
 use crate::secure::SecureStream;
 use crate::store::Store;
 use crate::screen::{ScreenView, ViewStatus};
-use crate::{discovery, pairing, screen, transfer, util};
+use crate::{discovery, pairing, screen, transfer, util, wol};
 
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 /// A device is shown as offline after missing three beacons.
@@ -78,6 +78,8 @@ pub struct PeerView {
     pub session: SessionState,
     /// True while the peer has a connection open to this device.
     pub connected_to_us: bool,
+    /// True when this device knows how to switch the peer on over the network.
+    pub can_wake: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +150,8 @@ pub enum Command {
     CloseScreen,
     /// Stop the device that is viewing this PC's screen.
     StopSharing,
+    /// Switch on a paired device that is off (Wake-on-LAN).
+    Wake { id: String },
 }
 
 struct Transfer {
@@ -264,6 +268,7 @@ impl NodeHandle {
                     paired: true,
                     session: SessionState::Idle,
                     connected_to_us: false,
+                    can_wake: trusted.mac.is_some(),
                 },
             );
         }
@@ -277,6 +282,7 @@ impl NodeHandle {
                 paired: false,
                 session: SessionState::Idle,
                 connected_to_us: false,
+                can_wake: false,
             });
             // Unpaired devices disappear from the list once they go offline.
             view.online = online;
@@ -415,6 +421,12 @@ async fn discovery_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>) {
             beacon.id.clone(),
             Discovered { name: beacon.name.clone(), addr, last_seen: Instant::now() },
         );
+        // On first sight, and until the address is known (for example for a
+        // device paired after it was first seen).
+        let unknown = shared.lock().store.trusted_by_id(&beacon.id).is_some_and(|p| p.mac.is_none());
+        if previous.is_none() || unknown {
+            remember_mac(&shared, &beacon.id, from.ip());
+        }
         match previous {
             None => {
                 tracing::info!(id = %beacon.id, name = %beacon.name, %addr, "device discovered");
@@ -427,6 +439,29 @@ async fn discovery_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>) {
 }
 
 /// Wakes the UI once a second so devices that stopped announcing turn offline.
+/// Notes a paired device's network card address while it is online, so it can
+/// be woken later. Runs in the background: the lookup can take a moment.
+fn remember_mac(shared: &Arc<Shared>, id: &str, ip: std::net::IpAddr) {
+    let std::net::IpAddr::V4(ip) = ip else { return };
+    if ip.is_loopback() || shared.lock().store.trusted_by_id(id).is_none() {
+        return;
+    }
+    let (shared, id) = (shared.clone(), id.to_string());
+    tokio::spawn(async move {
+        let Ok(Some(mac)) = tokio::task::spawn_blocking(move || wol::lookup_mac(ip)).await else { return };
+        let mac = wol::format_mac(&mac);
+        let mut inner = shared.lock();
+        let Some(peer) = inner.store.config.trusted.iter_mut().find(|p| p.id == id) else { return };
+        if peer.mac.as_deref() != Some(mac.as_str()) {
+            tracing::info!(%id, %mac, "network card address noted for wake-up");
+            peer.mac = Some(mac);
+            shared.save(&inner);
+            drop(inner);
+            shared.changed();
+        }
+    });
+}
+
 async fn tick_loop(shared: Arc<Shared>) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -709,6 +744,24 @@ async fn command_loop(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver
                 if let Some((_, stop)) = &shared.lock().sharing {
                     stop.notify_one();
                 }
+            }
+            Command::Wake { id } => {
+                let target = {
+                    let inner = shared.lock();
+                    inner.store.trusted_by_id(&id).map(|p| (p.name.clone(), p.mac.as_deref().and_then(wol::parse_mac)))
+                };
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    match target {
+                        Some((name, Some(mac))) => match wol::wake(&mac).await {
+                            Ok(()) => shared.set_notice(format!(
+                                "Wake-up signal sent to {name}. It appears in the list when it has started."
+                            )),
+                            Err(e) => shared.set_notice(format!("Could not send the wake-up signal: {e}")),
+                        },
+                        _ => shared.set_notice("That PC's network card address is not known yet."),
+                    }
+                });
             }
             Command::AddByAddress { addr } => {
                 let shared = shared.clone();
