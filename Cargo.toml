@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/homelink-core", "crates/homelink-app"]
+members = ["crates/homelink-core", "crates/homelink-app", "crates/homelink-screen"]
 
 [workspace.package]
 version = "0.1.0"
