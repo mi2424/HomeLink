@@ -288,6 +288,9 @@ impl App {
                     {
                         self.node.send(Command::Connect { id: peer.id.clone() });
                     }
+                    if !peer.online && peer.can_wake && ui.button("Wake up").clicked() {
+                        self.node.send(Command::Wake { id: peer.id.clone() });
+                    }
                     if ui.button("Forget").clicked() {
                         self.node.send(Command::Forget { id: peer.id.clone() });
                     }

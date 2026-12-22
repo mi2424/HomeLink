@@ -2,7 +2,9 @@
 #![cfg_attr(all(not(debug_assertions), windows), windows_subsystem = "windows")]
 
 mod headless;
+mod install;
 mod report;
+mod service;
 mod ui;
 mod viewer;
 
@@ -23,6 +25,10 @@ Usage: homelink [options]
   --send <id> <path>  Send a file or folder to a paired PC, then exit.
                       <id> is that PC's 9-digit ID. Runs without a window.
                       Repeat --send to send several items.
+  --install           Set this PC up for unattended use: HomeLink then starts with
+                      Windows, before anyone signs in, and can show the sign-in
+                      screen. Asks for administrator rights.
+  --uninstall         Undo --install.
   --view <id>         Open the window showing that paired PC's screen.
   --watch-only        Open remote screens without mouse and keyboard control.
   --no-remote-input   Other PCs may watch this PC's screen but not control it.
@@ -33,6 +39,19 @@ Usage: homelink [options]
   --help              Show this text.
 ";
 
+/// What this run of the program is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// The window, or the windowless device with --headless.
+    Normal,
+    /// Started by Windows as the background service.
+    Service,
+    /// Started by the service: the device itself, running as SYSTEM.
+    Agent,
+    Install,
+    Uninstall,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RendererChoice {
     Auto,
@@ -41,6 +60,7 @@ pub enum RendererChoice {
 }
 
 struct Args {
+    mode: Mode,
     headless: bool,
     video_selftest: bool,
     start_view: ui::StartView,
@@ -51,6 +71,7 @@ struct Args {
 }
 
 fn parse_args() -> Result<Option<Args>> {
+    let mut mode = Mode::Normal;
     let mut headless = false;
     let mut video_selftest = false;
     let mut start_view = ui::StartView::default();
@@ -61,6 +82,10 @@ fn parse_args() -> Result<Option<Args>> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => headless = true,
+            "--service" => mode = Mode::Service,
+            "--agent" => mode = Mode::Agent,
+            "--install" => mode = Mode::Install,
+            "--uninstall" => mode = Mode::Uninstall,
             "--view" => {
                 let id: String = args
                     .next()
@@ -113,8 +138,14 @@ fn parse_args() -> Result<Option<Args>> {
             other => bail!("unknown option: {other}\n\n{USAGE}"),
         }
     }
+    if mode == Mode::Agent {
+        // One identity for the whole PC, and files where every user can find them.
+        headless = true;
+        options.data_dir = service::data_dir();
+        options.receive_dir = Some(service::receive_dir());
+    }
     options.allow_pairing = !headless;
-    Ok(Some(Args { headless, video_selftest, start_view, send, renderer, options }))
+    Ok(Some(Args { mode, headless, video_selftest, start_view, send, renderer, options }))
 }
 
 /// Prints what this PC's video path can do. The lines also go to the log.
@@ -151,12 +182,51 @@ fn main() {
             std::process::exit(2);
         }
     };
+    match args.mode {
+        Mode::Service => {
+            report::init_named(&service::log_dir(), "service.log", false);
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), "service starting");
+            if let Err(e) = service::run() {
+                report::fatal(&format!("{e:#}"), false);
+                std::process::exit(1);
+            }
+            return;
+        }
+        Mode::Install | Mode::Uninstall => {
+            report::init(&args.options.data_dir, true);
+            match install::run(args.mode == Mode::Install) {
+                Ok(Some(message)) => report::info(&message),
+                // An elevated copy of this program is doing the work.
+                Ok(None) => {}
+                Err(e) => {
+                    report::fatal(&format!("{e:#}"), true);
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        Mode::Normal | Mode::Agent => {}
+    }
     let show_dialogs = !args.headless;
+    // The window and the background service would be the same device twice.
+    if args.mode == Mode::Normal && !args.headless && service::is_active() {
+        report::info(
+            "HomeLink is already running in the background on this PC, so the window is not needed.\n\n\
+             To pair another PC or change the name, run uninstall.bat, use the window, \
+             then run install.bat again.",
+        );
+        return;
+    }
     // Before any window exists: real pixel coordinates on scaled displays.
     homelink_screen::init_process();
-    report::init(&args.options.data_dir, show_dialogs);
+    if args.mode == Mode::Agent {
+        report::init(&service::log_dir(), false);
+    } else {
+        report::init(&args.options.data_dir, show_dialogs);
+    }
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        mode = ?args.mode,
         headless = args.headless,
         renderer = ?args.renderer,
         "starting"

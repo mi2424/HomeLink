@@ -104,6 +104,22 @@ if (Test-Path $exe) {
     Run-Test 'Test 4: window, default renderer' 'diag-auto' @() 10 $false
 }
 
+Section 'Background service'
+try {
+    $svc = Get-Service -Name HomeLink -ErrorAction Stop
+    Add "Service: $($svc.Status), start type $($svc.StartType)"
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='homelink.exe'")) {
+        Add ("  process {0}, session {1}: {2}" -f $p.ProcessId, $p.SessionId, $p.CommandLine)
+    }
+} catch { Add 'Service: not installed' }
+foreach ($name in 'service.log', 'homelink.log') {
+    $file = Join-Path $env:ProgramData "HomeLink\logs\$name"
+    if (Test-Path $file) {
+        Add "--- $name (last 40 lines)"
+        Get-Content $file -Tail 40 | ForEach-Object { if ($_.Length -gt 400) { Add ($_.Substring(0, 400) + ' ...') } else { Add $_ } }
+    }
+}
+
 Section 'Recent Windows error log entries for homelink'
 try {
     $events = Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Level = 2; StartTime = (Get-Date).AddMinutes(-15) } -ErrorAction Stop |

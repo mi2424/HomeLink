@@ -3,6 +3,7 @@
 pub mod capture;
 pub mod convert;
 pub mod decoder;
+pub mod desktop;
 pub mod encoder;
 pub mod host;
 pub mod input;

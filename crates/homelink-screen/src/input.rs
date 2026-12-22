@@ -165,6 +165,44 @@ impl Injector {
     }
 }
 
+/// Injects input from a thread of its own. Input only reaches the desktop the
+/// sending thread is attached to, so this thread keeps following the one that
+/// is showing (see `desktop`). Dropping it releases everything still held.
+pub struct InputThread {
+    events: std::sync::mpsc::Sender<(InputEvent, ScreenRect)>,
+}
+
+impl InputThread {
+    pub fn start() -> Self {
+        let (events, incoming) = std::sync::mpsc::channel::<(InputEvent, ScreenRect)>();
+        std::thread::Builder::new()
+            .name("screen-input".into())
+            .spawn(move || {
+                let mut injector = Injector::default();
+                let mut showing = crate::desktop::follow();
+                let mut checked = std::time::Instant::now();
+                while let Ok((event, screen)) = incoming.recv() {
+                    if checked.elapsed() > std::time::Duration::from_millis(200) {
+                        checked = std::time::Instant::now();
+                        let now = crate::desktop::showing();
+                        if now.is_some() && now != showing {
+                            // Keys held on the old desktop would stay down there.
+                            injector.release_all();
+                            showing = crate::desktop::follow();
+                        }
+                    }
+                    injector.inject(event, screen);
+                }
+            })
+            .expect("cannot start the input thread");
+        Self { events }
+    }
+
+    pub fn send(&self, event: InputEvent, screen: ScreenRect) {
+        let _ = self.events.send((event, screen));
+    }
+}
+
 impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all();

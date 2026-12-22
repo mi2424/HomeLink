@@ -16,6 +16,10 @@ pub struct TrustedPeer {
     /// Last address the peer was reached at, used when discovery has not seen it yet.
     #[serde(default)]
     pub last_addr: Option<String>,
+    /// The peer's network card address, learned while it is online and used
+    /// to switch it on again (Wake-on-LAN).
+    #[serde(default)]
+    pub mac: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -104,6 +108,7 @@ impl Store {
                 name: name.to_string(),
                 public_key: hex,
                 last_addr: addr,
+                mac: None,
             });
         }
     }

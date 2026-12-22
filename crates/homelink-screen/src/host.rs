@@ -9,6 +9,7 @@ use anyhow::{bail, Result};
 use tokio::sync::mpsc;
 
 use crate::capture::{Captured, Capturer};
+use crate::desktop;
 use crate::convert::{bgra_to_nv12, nv12_len};
 use crate::encoder::{EncodedFrame, Encoder, EncoderConfig};
 use crate::input::{cursor_kind, ScreenRect};
@@ -113,6 +114,29 @@ fn run(
     }
 }
 
+/// Attaches this thread to the desktop that is showing and starts capturing it.
+fn open_capture() -> Result<(Capturer, Option<String>)> {
+    let showing = desktop::follow();
+    Ok((Capturer::new()?, showing))
+}
+
+/// The same, patiently: while Windows switches desktops capture is refused
+/// for a moment.
+fn reopen_capture(stop: &AtomicBool) -> Result<(Capturer, Option<String>)> {
+    let mut last = None;
+    for _ in 0..40 {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match open_capture() {
+            Ok(opened) => return Ok(opened),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("sharing was stopped")))
+}
+
 /// Shares until stopped (`Ok`) or until capture has to be set up again (`Err`).
 fn share(
     tx: &mpsc::Sender<HostEvent>,
@@ -120,7 +144,8 @@ fn share(
     keyframe: &AtomicBool,
     screen: &Mutex<ScreenRect>,
 ) -> Result<()> {
-    let mut capturer = Capturer::new()?;
+    let (mut capturer, mut showing) = open_capture()?;
+    let mut desktop_checked = Instant::now();
     // Encoders need even sizes; an odd last row or column is dropped.
     let (w, h) = (capturer.width & !1, capturer.height & !1);
     let mut encoder = Encoder::open_best(EncoderConfig::for_screen(w, h, FPS))?;
@@ -164,14 +189,33 @@ fn share(
             std::thread::sleep(next_due - now);
         }
 
+        // The sign-in screen and permission prompts live on another
+        // desktop; when Windows switches to one, capture has to follow.
+        let mut lost = false;
+        if desktop_checked.elapsed() > Duration::from_millis(250) {
+            desktop_checked = Instant::now();
+            lost = desktop::showing().is_some_and(|name| Some(&name) != showing.as_ref());
+        }
         let mut fresh = false;
-        match capturer.next_frame(20, |bgra, stride| {
-            bgra_to_nv12(bgra, stride, w as usize, h as usize, &mut nv12);
-            fresh = true;
-        })? {
-            Captured::Frame => have_picture = true,
-            Captured::Unchanged => {}
-            Captured::Lost => bail!("the screen was switched or resized"),
+        if !lost {
+            match capturer.next_frame(20, |bgra, stride| {
+                bgra_to_nv12(bgra, stride, w as usize, h as usize, &mut nv12);
+                fresh = true;
+            }) {
+                Ok(Captured::Frame) => have_picture = true,
+                Ok(Captured::Unchanged) => {}
+                Ok(Captured::Lost) | Err(_) => lost = true,
+            }
+        }
+        if lost {
+            drop(capturer);
+            (capturer, showing) = reopen_capture(stop)?;
+            if (capturer.width & !1, capturer.height & !1) != (w, h) {
+                bail!("the screen size changed");
+            }
+            tracing::info!(desktop = ?showing, "screen capture moved to the desktop now showing");
+            have_picture = false;
+            continue;
         }
         // A still screen sends nothing, unless the viewer needs a keyframe.
         if !fresh && !(need_key && have_picture) {
