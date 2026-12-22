@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Result};
 use homelink_screen::decoder::Decoder;
 use homelink_screen::host::{Host, HostEvent};
-use homelink_screen::input::{InputEvent, Injector};
+use homelink_screen::input::{InputEvent, InputThread};
 use tokio::sync::{mpsc, Notify as Signal};
 use tokio::time::timeout;
 
@@ -43,7 +43,7 @@ pub async fn serve(stream: SecureStream, allow_input: bool, stop: Arc<Signal>) -
 
     // Reads the viewer's messages. Dropping it releases any key still held.
     let mut input = tokio::spawn(async move {
-        let mut injector = Injector::default();
+        let injector = InputThread::start();
         loop {
             let msg = timeout(SILENCE_LIMIT, reader.recv())
                 .await
@@ -65,7 +65,7 @@ pub async fn serve(stream: SecureStream, allow_input: bool, stop: Arc<Signal>) -
                 _ => bail!("unexpected message from the viewer"),
             };
             if allow_input {
-                injector.inject(event, control.screen());
+                injector.send(event, control.screen());
             }
         }
     });

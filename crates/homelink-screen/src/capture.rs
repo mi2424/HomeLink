@@ -13,6 +13,11 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, SRCCOPY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
@@ -30,15 +35,17 @@ pub enum Captured {
     Lost,
 }
 
-pub struct Capturer {
+/// Fast capture straight from the graphics card. Needs a monitor (or a
+/// dummy plug) on the graphics output.
+struct Dxgi {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
-    pub width: u32,
-    pub height: u32,
+    width: u32,
+    height: u32,
     /// Where this monitor sits on the Windows desktop, in pixels.
-    pub desktop: RECT,
-    pub adapter_name: String,
+    desktop: RECT,
+    adapter_name: String,
 }
 
 /// The monitor Windows calls primary: the one whose top-left corner is (0, 0).
@@ -62,8 +69,8 @@ fn primary_output(factory: &IDXGIFactory1) -> Result<(IDXGIAdapter1, IDXGIOutput
     first.ok_or_else(|| anyhow!("no monitor is attached to this PC"))
 }
 
-impl Capturer {
-    pub fn new() -> Result<Self> {
+impl Dxgi {
+    fn new() -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("DXGI is not available")?;
             let (adapter, output, desktop) = primary_output(&factory)?;
@@ -120,7 +127,7 @@ impl Capturer {
 
     /// Waits up to `timeout_ms` for the screen to change. On a new image,
     /// `use_frame` gets the BGRA pixels and the number of bytes per row.
-    pub fn next_frame(
+    fn next_frame(
         &mut self,
         timeout_ms: u32,
         use_frame: impl FnOnce(&[u8], usize),
@@ -156,6 +163,160 @@ impl Capturer {
             use_frame(pixels, stride);
             self.context.Unmap(&self.staging, 0);
             Ok(Captured::Frame)
+        }
+    }
+}
+
+/// Plain Windows screen copy. Slower, but it works where the fast way does
+/// not: most importantly on a PC with no monitor plugged in, where Windows
+/// still keeps a (small) desktop.
+struct Gdi {
+    screen: HDC,
+    memory: HDC,
+    bitmap: HBITMAP,
+    bits: *const u8,
+    width: u32,
+    height: u32,
+    previous: Vec<u8>,
+}
+
+impl Gdi {
+    fn new() -> Result<Self> {
+        unsafe {
+            let width = GetSystemMetrics(SM_CXSCREEN);
+            let height = GetSystemMetrics(SM_CYSCREEN);
+            if width <= 0 || height <= 0 {
+                bail!("Windows reports no desktop to capture");
+            }
+            let screen = GetDC(None);
+            if screen.is_invalid() {
+                bail!("cannot open the screen for copying");
+            }
+            let memory = CreateCompatibleDC(Some(screen));
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    // Negative: rows run top to bottom, like every other frame here.
+                    biHeight: -height,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = match CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) if !bits.is_null() => bitmap,
+                _ => {
+                    let _ = DeleteDC(memory);
+                    ReleaseDC(None, screen);
+                    bail!("cannot allocate the screen copy");
+                }
+            };
+            SelectObject(memory, bitmap.into());
+            Ok(Self {
+                screen,
+                memory,
+                bitmap,
+                bits: bits as *const u8,
+                width: width as u32,
+                height: height as u32,
+                previous: Vec::new(),
+            })
+        }
+    }
+
+    fn next_frame(&mut self, timeout_ms: u32, use_frame: impl FnOnce(&[u8], usize)) -> Result<Captured> {
+        // There is no "wait for a change" here, so look at a steady pace.
+        std::thread::sleep(std::time::Duration::from_millis(timeout_ms.min(12) as u64));
+        unsafe {
+            let copied = BitBlt(
+                self.memory, 0, 0, self.width as i32, self.height as i32,
+                Some(self.screen), 0, 0, SRCCOPY | CAPTUREBLT,
+            );
+            if copied.is_err() {
+                // Typically the desktop was switched under us.
+                return Ok(Captured::Lost);
+            }
+            let stride = self.width as usize * 4;
+            // SAFETY: the bitmap is `height` rows of `stride` bytes and lives as long as `self`.
+            let pixels = std::slice::from_raw_parts(self.bits, stride * self.height as usize);
+            if self.previous == pixels {
+                return Ok(Captured::Unchanged);
+            }
+            self.previous.clear();
+            self.previous.extend_from_slice(pixels);
+            use_frame(pixels, stride);
+            Ok(Captured::Frame)
+        }
+    }
+}
+
+impl Drop for Gdi {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteDC(self.memory);
+            let _ = DeleteObject(self.bitmap.into());
+            ReleaseDC(None, self.screen);
+        }
+    }
+}
+
+enum Method {
+    Dxgi(Dxgi),
+    Gdi(Gdi),
+}
+
+/// Captures the primary screen, by the best method that works on this PC.
+pub struct Capturer {
+    method: Method,
+    pub width: u32,
+    pub height: u32,
+    /// Where this screen sits on the Windows desktop, in pixels.
+    pub desktop: RECT,
+    /// The graphics card, or a note that the slow method is in use.
+    pub adapter_name: String,
+}
+
+impl Capturer {
+    pub fn new() -> Result<Self> {
+        // HOMELINK_CAPTURE=gdi forces the fallback, for testing it.
+        let forced = std::env::var("HOMELINK_CAPTURE").is_ok_and(|v| v.eq_ignore_ascii_case("gdi"));
+        let fast = if forced { Err(anyhow!("turned off by HOMELINK_CAPTURE")) } else { Dxgi::new() };
+        match fast {
+            Ok(dxgi) => Ok(Self {
+                width: dxgi.width,
+                height: dxgi.height,
+                desktop: dxgi.desktop,
+                adapter_name: dxgi.adapter_name.clone(),
+                method: Method::Dxgi(dxgi),
+            }),
+            Err(fast_error) => {
+                let gdi = Gdi::new().map_err(|e| anyhow!("{fast_error:#}; and the fallback failed too: {e:#}"))?;
+                tracing::debug!("fast screen capture is not available ({fast_error:#}); using the plain screen copy");
+                Ok(Self {
+                    width: gdi.width,
+                    height: gdi.height,
+                    desktop: RECT { left: 0, top: 0, right: gdi.width as i32, bottom: gdi.height as i32 },
+                    adapter_name: "plain screen copy (no monitor or no fast capture)".to_string(),
+                    method: Method::Gdi(gdi),
+                })
+            }
+        }
+    }
+
+    /// True when the slow fallback is in use.
+    pub fn is_fallback(&self) -> bool {
+        matches!(self.method, Method::Gdi(_))
+    }
+
+    /// Waits up to `timeout_ms` for the screen to change. On a new image,
+    /// `use_frame` gets the BGRA pixels and the number of bytes per row.
+    pub fn next_frame(&mut self, timeout_ms: u32, use_frame: impl FnOnce(&[u8], usize)) -> Result<Captured> {
+        match &mut self.method {
+            Method::Dxgi(dxgi) => dxgi.next_frame(timeout_ms, use_frame),
+            Method::Gdi(gdi) => gdi.next_frame(timeout_ms, use_frame),
         }
     }
 }
