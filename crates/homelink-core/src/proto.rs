@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const APP_TAG: &str = "homelink";
+/// The program's version, as shown to the user ("1.0.0").
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Raised whenever devices of different versions could no longer talk to each other.
 pub const PROTOCOL_VERSION: u32 = 4;
 pub const DISCOVERY_PORT: u16 = 47800;
@@ -18,6 +20,9 @@ pub struct Beacon {
     pub name: String,
     /// TCP port this device accepts connections on.
     pub port: u16,
+    /// The program version, for display. Empty from programs that predate it.
+    #[serde(default)]
+    pub ver: String,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]

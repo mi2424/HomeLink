@@ -54,6 +54,13 @@ pub async fn send_beacon(socket: &UdpSocket, beacon: &Beacon, port: u16) {
     }
 }
 
+/// A HomeLink beacon of another protocol version: a PC that needs the same
+/// program version before the two can work together.
+pub fn parse_mismatched(data: &[u8]) -> Option<Beacon> {
+    let beacon: Beacon = serde_json::from_slice(data).ok()?;
+    (beacon.app == APP_TAG && beacon.v != PROTOCOL_VERSION).then_some(beacon)
+}
+
 /// Returns the beacon if the packet is a HomeLink beacon of this protocol version.
 pub fn parse_beacon(data: &[u8]) -> Option<Beacon> {
     let beacon: Beacon = serde_json::from_slice(data).ok()?;

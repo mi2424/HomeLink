@@ -13,7 +13,7 @@ use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use crate::proto::{Beacon, Intent, Msg, APP_TAG, DEFAULT_TCP_PORT, DISCOVERY_PORT, PROTOCOL_VERSION};
+use crate::proto::{Beacon, Intent, Msg, APP_TAG, DEFAULT_TCP_PORT, DISCOVERY_PORT, PROTOCOL_VERSION, VERSION};
 use crate::secure::SecureStream;
 use crate::store::Store;
 use crate::screen::{ScreenView, ViewStatus};
@@ -80,6 +80,8 @@ pub struct PeerView {
     pub connected_to_us: bool,
     /// True when this device knows how to switch the peer on over the network.
     pub can_wake: bool,
+    /// The HomeLink version the peer runs, once it has been seen online.
+    pub version: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +168,7 @@ struct Discovered {
     name: String,
     addr: SocketAddr,
     last_seen: Instant,
+    version: Option<String>,
 }
 
 struct Session {
@@ -269,6 +272,7 @@ impl NodeHandle {
                     session: SessionState::Idle,
                     connected_to_us: false,
                     can_wake: trusted.mac.is_some(),
+                    version: None,
                 },
             );
         }
@@ -283,11 +287,13 @@ impl NodeHandle {
                 session: SessionState::Idle,
                 connected_to_us: false,
                 can_wake: false,
+                version: None,
             });
             // Unpaired devices disappear from the list once they go offline.
             view.online = online;
             view.addr = Some(found.addr);
             view.name = found.name.clone();
+            view.version = found.version.clone();
         }
         for (id, session) in &inner.sessions {
             if let Some(view) = peers.get_mut(id) {
@@ -395,6 +401,7 @@ async fn beacon_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>, port: u16) {
             id: shared.my_id.clone(),
             name: shared.my_name(),
             port: shared.tcp_port,
+            ver: VERSION.to_string(),
         };
         discovery::send_beacon(&udp, &beacon, port).await;
         tokio::time::sleep(BEACON_INTERVAL).await;
@@ -403,6 +410,8 @@ async fn beacon_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>, port: u16) {
 
 async fn discovery_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>) {
     let mut buf = [0u8; 2048];
+    // PCs running an incompatible version, already pointed out to the user.
+    let mut mismatched = std::collections::HashSet::new();
     loop {
         let (len, from) = match udp.recv_from(&mut buf).await {
             Ok(received) => received,
@@ -412,14 +421,31 @@ async fn discovery_loop(shared: Arc<Shared>, udp: Arc<UdpSocket>) {
                 continue;
             }
         };
-        let Some(beacon) = discovery::parse_beacon(&buf[..len]) else { continue };
+        let Some(beacon) = discovery::parse_beacon(&buf[..len]) else {
+            if let Some(other) = discovery::parse_mismatched(&buf[..len]) {
+                if other.id != shared.my_id && mismatched.insert(other.id.clone()) {
+                    let theirs = if other.ver.is_empty() { "an older version".to_string() } else { format!("version {}", other.ver) };
+                    tracing::warn!(name = %other.name, their_protocol = other.v, "a PC with an incompatible HomeLink version is on the network");
+                    shared.set_notice(format!(
+                        "{} runs {theirs} of HomeLink, which cannot work with version {VERSION} on this PC. Install the same version on both.",
+                        other.name
+                    ));
+                }
+            }
+            continue;
+        };
         if beacon.id == shared.my_id {
             continue;
         }
         let addr = SocketAddr::new(from.ip(), beacon.port);
         let previous = shared.lock().discovered.insert(
             beacon.id.clone(),
-            Discovered { name: beacon.name.clone(), addr, last_seen: Instant::now() },
+            Discovered {
+                name: beacon.name.clone(),
+                addr,
+                last_seen: Instant::now(),
+                version: (!beacon.ver.is_empty()).then(|| beacon.ver.clone()),
+            },
         );
         // On first sight, and until the address is known (for example for a
         // device paired after it was first seen).
@@ -818,7 +844,7 @@ async fn probe(shared: &Shared, addr: SocketAddr) -> Result<String> {
     }
     shared.lock().discovered.insert(
         id,
-        Discovered { name: name.clone(), addr, last_seen: Instant::now() },
+        Discovered { name: name.clone(), addr, last_seen: Instant::now(), version: None },
     );
     Ok(name)
 }

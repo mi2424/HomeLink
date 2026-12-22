@@ -1,13 +1,13 @@
 [package]
 name = "homelink"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
 eframe = { version = "0.38.1", features = ["glow"] }
-homelink-core = { version = "0.1.0", path = "../homelink-core" }
-homelink-screen = { version = "0.1.0", path = "../homelink-screen" }
+homelink-core = { version = "1.0.0", path = "../homelink-core" }
+homelink-screen = { version = "1.0.0", path = "../homelink-screen" }
 rfd = "0.18.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 tracing = "0.1.45"
