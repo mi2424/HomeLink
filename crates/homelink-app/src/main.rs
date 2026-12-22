@@ -5,11 +5,13 @@ mod headless;
 mod install;
 mod report;
 mod service;
+mod files;
 mod theme;
+mod update;
 mod ui;
 mod viewer;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use homelink_core::{store, NodeOptions};
@@ -33,6 +35,7 @@ Usage: homelink [options]
   --view <id>         Open the window showing that paired PC's screen.
   --watch-only        Open remote screens without mouse and keyboard control.
   --no-remote-input   Other PCs may watch this PC's screen but not control it.
+  --no-update         Do not look for or install newer versions.
   --video-selftest    Capture, encode and decode this PC's screen for a few
                       seconds and print which encoder is used and how fast it is.
   --renderer <name>   How the window is drawn: auto (default), glow or wgpu.
@@ -69,6 +72,8 @@ struct Args {
     send: Option<(String, Vec<PathBuf>)>,
     renderer: RendererChoice,
     options: NodeOptions,
+    /// Look for newer versions and install them.
+    auto_update: bool,
 }
 
 fn parse_args() -> Result<Option<Args>> {
@@ -78,6 +83,7 @@ fn parse_args() -> Result<Option<Args>> {
     let mut start_view = ui::StartView::default();
     let mut send: Option<(String, Vec<PathBuf>)> = None;
     let mut renderer = RendererChoice::Auto;
+    let mut auto_update = true;
     let mut options = NodeOptions::new(store::default_data_dir());
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -97,6 +103,31 @@ fn parse_args() -> Result<Option<Args>> {
                 start_view.id = Some(id);
             }
             "--watch-only" => start_view.watch_only = true,
+            "--no-update" => auto_update = false,
+            "--after-update" => {
+                // Started by the previous version, which is about to leave.
+                if let Some(pid) = args.next().and_then(|p| p.parse().ok()) {
+                    update::wait_for_old(pid);
+                }
+                start_view.updated = true;
+            }
+            "--new-release-key" => {
+                let path = args.next().ok_or_else(|| anyhow!("--new-release-key needs a file name"))?;
+                println!("public key: {}", update::new_release_key(Path::new(&path))?);
+                std::process::exit(0);
+            }
+            "--sign-release" => {
+                let key = args.next().ok_or_else(|| anyhow!("--sign-release needs the key file"))?;
+                let out = args.next().ok_or_else(|| anyhow!("--sign-release needs an output file"))?;
+                println!("{}", update::sign_release(Path::new(&key), Path::new(&out))?);
+                std::process::exit(0);
+            }
+            "--get-files" => {
+                start_view.browse = Some(
+                    args.next().ok_or_else(|| anyhow!("--get-files needs a device ID and a folder"))?,
+                );
+                start_view.browse_path = args.next().unwrap_or_default();
+            }
             "--no-remote-input" => options.allow_remote_input = false,
             "--video-selftest" => {
                 video_selftest = true;
@@ -150,7 +181,10 @@ fn parse_args() -> Result<Option<Args>> {
         options.receive_dir = Some(service::receive_dir());
     }
     options.allow_pairing = !headless;
-    Ok(Some(Args { mode, headless, video_selftest, start_view, send, renderer, options }))
+    // Only the window and the installed background program update themselves;
+    // one-off runs (sending a file, tests) leave the program file alone.
+    let auto_update = auto_update && (mode == Mode::Agent || (mode == Mode::Normal && !headless));
+    Ok(Some(Args { mode, headless, video_selftest, start_view, send, renderer, options, auto_update }))
 }
 
 /// Prints what this PC's video path can do. The lines also go to the log.
@@ -169,9 +203,9 @@ fn run(args: Args) -> Result<()> {
     }
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     if args.headless {
-        headless::run(runtime, args.options, args.send)
+        headless::run(runtime, args.options, args.send, args.auto_update)
     } else {
-        ui::run(runtime, args.options, args.renderer, args.start_view)
+        ui::run(runtime, args.options, args.renderer, args.start_view, args.auto_update)
     }
 }
 

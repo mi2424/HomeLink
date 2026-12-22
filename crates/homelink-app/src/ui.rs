@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use eframe::egui::{self, Align, Layout, RichText};
@@ -15,6 +16,7 @@ use homelink_core::{
 };
 
 use crate::theme::{self, ACCENT, AMBER, GREEN, MUTED, RED};
+use crate::update::{self, AfterInstall, Updater};
 use crate::viewer::Viewer;
 use crate::{report, RendererChoice};
 
@@ -25,6 +27,11 @@ pub struct StartView {
     pub id: Option<String>,
     /// Open remote screens with mouse and keyboard control switched off.
     pub watch_only: bool,
+    /// Open the "Get files" window on this device, at `browse_path`.
+    pub browse: Option<String>,
+    pub browse_path: String,
+    /// This run was started by the previous version after it updated itself.
+    pub updated: bool,
 }
 
 pub fn run(
@@ -32,6 +39,7 @@ pub fn run(
     options: NodeOptions,
     choice: RendererChoice,
     start: StartView,
+    auto_update: bool,
 ) -> Result<()> {
     // OpenGL is the default: the Vulkan driver of some Intel graphics chips
     // crashes the whole process inside wgpu, which no error handling can catch.
@@ -72,6 +80,20 @@ pub fn run(
             if let Some(id) = start.id {
                 node.send(Command::ViewScreen { id });
             }
+            let updater = auto_update.then(|| {
+                update::clean_up();
+                let watched = node.clone();
+                let ctx = cc.egui_ctx.clone();
+                Updater::start(
+                    Duration::from_secs(4),
+                    AfterInstall::Relaunch,
+                    move || update::is_idle(&watched.snapshot()),
+                    move || ctx.request_repaint(),
+                )
+            });
+            if let Some(id) = start.browse {
+                node.send(Command::Browse { id: id.replace(' ', ""), path: start.browse_path });
+            }
             Ok(Box::new(App {
                 first_frame: true,
                 node,
@@ -83,6 +105,10 @@ pub fn run(
                 dropped: Vec::new(),
                 viewer: None,
                 watch_only: start.watch_only,
+                browser: Default::default(),
+                updater,
+                updated: start.updated,
+                asked_check: false,
             }))
         }),
     );
@@ -113,6 +139,14 @@ struct App {
     /// The remote screen view, while one is open.
     viewer: Option<Viewer>,
     watch_only: bool,
+    /// The "Get files" window.
+    browser: crate::files::Browser,
+    /// Looks for newer versions; `None` when that is switched off.
+    updater: Option<Updater>,
+    /// This run is the new version, just started by the old one.
+    updated: bool,
+    /// The user pressed "Check for updates" in this run.
+    asked_check: bool,
 }
 
 /// Accepts "192.168.1.20" (default port) or "192.168.1.20:47801".
@@ -123,7 +157,7 @@ fn parse_address(text: &str) -> Option<SocketAddr> {
         .or_else(|| text.parse::<IpAddr>().ok().map(|ip| SocketAddr::new(ip, DEFAULT_TCP_PORT)))
 }
 
-fn human_bytes(bytes: u64) -> String {
+pub fn human_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     let b = bytes as f64;
     if b < KB {
@@ -294,6 +328,13 @@ impl App {
                                 .send(Command::SendFiles { id: peer.id.clone(), paths: vec![folder] });
                         }
                     }
+                    if ui
+                        .add_enabled(reachable, egui::Button::new("Get files"))
+                        .on_hover_text("Look in this PC's folders and copy files from it")
+                        .clicked()
+                    {
+                        self.node.send(Command::Browse { id: peer.id.clone(), path: String::new() });
+                    }
                     if !peer.online && peer.can_wake && ui.button("Wake up").clicked() {
                         self.node.send(Command::Wake { id: peer.id.clone() });
                     }
@@ -328,6 +369,37 @@ impl App {
                     self.pair_codes.insert(peer.id.clone(), String::new());
                 }
             });
+        });
+    }
+
+    /// One line under the title while an update is found, running or just done.
+    fn update_line(&mut self, ui: &mut egui::Ui) {
+        let status = self.updater.as_ref().map(|u| u.status()).unwrap_or(update::Status::Quiet);
+        let (color, text) = match status {
+            // The routine checks stay silent; only a check the user asked for answers.
+            update::Status::Checking if self.asked_check => (MUTED, "Looking for a newer version...".to_string()),
+            update::Status::UpToDate if self.asked_check => (GREEN, "This is the newest version.".to_string()),
+            update::Status::Unreachable(reason) if self.asked_check => {
+                (AMBER, format!("Could not look for updates: {reason}"))
+            }
+            _ if self.updated => (GREEN, format!("Updated to version {}.", homelink_core::proto::VERSION)),
+            update::Status::Quiet
+            | update::Status::Checking
+            | update::Status::UpToDate
+            | update::Status::Unreachable(_) => return,
+            update::Status::Waiting { version } => {
+                (ACCENT, format!("Version {version} is available. It installs as soon as nothing is running."))
+            }
+            update::Status::Downloading { version, percent } => {
+                (ACCENT, format!("Downloading version {version}...  {percent}%"))
+            }
+            update::Status::Restarting { version } => (ACCENT, format!("Restarting as version {version}...")),
+            update::Status::Failed(reason) => (AMBER, reason),
+        };
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            theme::dot(ui, color);
+            ui.colored_label(color, text);
         });
     }
 
@@ -524,7 +596,10 @@ impl eframe::App for App {
                     }
                 }
                 let viewer = self.viewer.get_or_insert_with(|| Viewer::new(view, &ctx, !self.watch_only));
+                // With the "Get files" window open, clicks belong to it and not to the other PC.
+                viewer.paused = snapshot.browse.is_some();
                 viewer.show(ui, &self.node, view, &snapshot);
+                self.browser.show(&ctx, &self.node, &snapshot);
                 return;
             }
             None => {
@@ -541,10 +616,18 @@ impl eframe::App for App {
                     theme::logo(ui, 30.0);
                     ui.label(theme::bold("HomeLink").size(21.0));
                     theme::chip(ui, &format!("v{}", homelink_core::proto::VERSION), MUTED);
+                    if let Some(updater) = &self.updater {
+                        if ui.add(theme::quiet("Check for updates")).clicked() {
+                            self.asked_check = true;
+                            self.updated = false;
+                            updater.check_now();
+                        }
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(theme::muted("Encrypted  ·  home network only").size(12.5));
                     });
                 });
+                self.update_line(ui);
                 ui.add_space(6.0);
                 self.this_device(
                     ui,
@@ -594,6 +677,7 @@ impl eframe::App for App {
                 self.transfers(ui, &snapshot);
             });
         });
+        self.browser.show(&ctx, &self.node, &snapshot);
     }
 }
 

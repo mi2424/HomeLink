@@ -5,14 +5,21 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+blake3 = "1.8.9"
+ed25519-dalek = "3.0.0"
 eframe = { version = "0.38.1", features = ["glow"] }
-homelink-core = { version = "1.0.0", path = "../homelink-core" }
-homelink-screen = { version = "1.0.0", path = "../homelink-screen" }
+homelink-core = { path = "../homelink-core" }
+homelink-screen = { path = "../homelink-screen" }
+rand = "0.10"
 rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls"] }
 windows-service = "0.8.1"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_RemoteDesktop", "Win32_UI_Shell", "Win32_System_LibraryLoader"] }
+
