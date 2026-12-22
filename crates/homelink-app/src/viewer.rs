@@ -1,9 +1,9 @@
 //! The remote screen view: draws the other PC's screen and sends this PC's
 //! mouse and keyboard to it.
 
-use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Sense};
+use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, RichText, Sense};
 use homelink_core::screen::{ScreenView, ViewStatus};
-use homelink_core::{Command, NodeHandle};
+use homelink_core::{Command, NodeHandle, Snapshot, TransferState};
 use homelink_screen::input::InputEvent;
 use homelink_screen::keyhook;
 
@@ -114,7 +114,67 @@ impl Viewer {
         });
     }
 
-    fn menu(&mut self, ui: &mut egui::Ui, node: &NodeHandle, view: &ScreenView, state: &homelink_core::screen::ViewState) {
+    /// Sends files to the PC being viewed. The file picker is a Windows
+    /// dialog, so the keyboard and mouse go back to this PC first.
+    fn send(&mut self, node: &NodeHandle, view: &ScreenView, folder: bool) {
+        keyhook::stop();
+        self.release_buttons(view);
+        let dialog = rfd::FileDialog::new();
+        let paths = if folder {
+            dialog.set_title("Choose a folder to send").pick_folder().map(|f| vec![f])
+        } else {
+            dialog.set_title("Choose files to send").pick_files()
+        };
+        if let Some(paths) = paths {
+            node.send(Command::SendFiles { id: view.peer_id.clone(), paths });
+        }
+    }
+
+    /// Transfers with this PC that are running or just ended.
+    fn transfers(&self, ui: &mut egui::Ui, node: &NodeHandle, view: &ScreenView, snapshot: &Snapshot) {
+        for transfer in snapshot.transfers.iter().filter(|t| t.peer_id == view.peer_id).take(3) {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.label(theme::bold(&transfer.label).size(12.5));
+            let fraction = if transfer.total > 0 { transfer.done as f32 / transfer.total as f32 } else { 0.0 };
+            match &transfer.state {
+                TransferState::Preparing => {
+                    ui.label(theme::muted("Looking at the files...").size(12.0));
+                }
+                TransferState::Running => {
+                    ui.add(egui::ProgressBar::new(fraction).fill(theme::ACCENT).desired_height(8.0));
+                    ui.horizontal(|ui| {
+                        let speed = transfer.bytes_per_sec / 1024.0 / 1024.0;
+                        ui.label(theme::muted(format!("{:.0}%  ·  {speed:.0} MB/s", fraction * 100.0)).size(12.0));
+                        if ui.add(theme::quiet("Cancel")).clicked() {
+                            node.send(Command::CancelTransfer { id: transfer.id });
+                        }
+                    });
+                }
+                TransferState::Done { skipped } if skipped.is_empty() => {
+                    ui.label(RichText::new("Sent").color(GREEN).size(12.0));
+                }
+                TransferState::Done { skipped } => {
+                    ui.label(RichText::new(format!("Sent, {} left out", skipped.len())).color(AMBER).size(12.0));
+                }
+                TransferState::Failed(reason) => {
+                    ui.label(RichText::new(format!("Stopped: {reason}")).color(RED).size(12.0));
+                }
+                TransferState::Cancelled => {
+                    ui.label(theme::muted("Cancelled").size(12.0));
+                }
+            }
+            ui.add_space(4.0);
+        }
+    }
+
+    fn menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        node: &NodeHandle,
+        view: &ScreenView,
+        state: &homelink_core::screen::ViewState,
+        snapshot: &Snapshot,
+    ) {
         let ctx = ui.ctx().clone();
         let live = state.status == ViewStatus::Live;
         let wide = |ui: &mut egui::Ui, button: egui::Button<'static>| {
@@ -163,6 +223,22 @@ impl Viewer {
         }
 
         ui.add_space(12.0);
+        theme::section(ui, "Files");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding.x = 2.0;
+            let width = (ui.available_width() - 4.0) / 2.0;
+            if ui.add_sized([width, 32.0], egui::Button::new("Send files")).clicked() {
+                self.send(node, view, false);
+            }
+            if ui.add_sized([width, 32.0], egui::Button::new("Send folder")).clicked() {
+                self.send(node, view, true);
+            }
+        });
+        ui.label(theme::muted("Or drop files on this window.").size(12.0));
+        self.transfers(ui, node, view, snapshot);
+
+        ui.add_space(12.0);
         theme::section(ui, "Quality");
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -194,6 +270,7 @@ impl Viewer {
 
         // Figures at the bottom, out of the way.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.label(theme::muted(format!("HomeLink v{}", homelink_core::proto::VERSION)).size(11.5));
             if live {
                 ui.spacing_mut().item_spacing.y = 3.0;
                 // Some drivers put a stray character before the (R) sign.
@@ -203,12 +280,19 @@ impl Viewer {
                 ui.label(theme::muted(format!("{:.0} frames per second", state.fps)).size(12.5));
                 ui.label(theme::muted(format!("{} × {}", state.width, state.height)).size(12.5));
                 theme::section(ui, "Video");
+                ui.add_space(6.0);
             }
         });
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, node: &NodeHandle, view: &ScreenView) {
+    pub fn show(&mut self, ui: &mut egui::Ui, node: &NodeHandle, view: &ScreenView, snapshot: &Snapshot) {
         let state = view.state();
+        // Files dropped anywhere on the window go to the PC being viewed.
+        let dropped: Vec<std::path::PathBuf> =
+            ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if !dropped.is_empty() {
+            node.send(Command::SendFiles { id: view.peer_id.clone(), paths: dropped });
+        }
         let side = egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(if self.menu_open { 14 } else { 4 }));
         let width = if self.menu_open { MENU_WIDTH } else { MENU_CLOSED_WIDTH };
         egui::Panel::left(if self.menu_open { "viewer-menu" } else { "viewer-menu-strip" })
@@ -218,7 +302,7 @@ impl Viewer {
             .frame(side)
             .show(ui, |ui| {
                 if self.menu_open {
-                    self.menu(ui, node, view, &state);
+                    self.menu(ui, node, view, &state, snapshot);
                 } else {
                     self.menu_strip(ui, node);
                 }

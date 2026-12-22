@@ -1,87 +1,181 @@
-# HomeLink
+<h1 align="center">HomeLink</h1>
 
-Connects the PCs on a home network: file transfer and remote control (in progress).
+<p align="center">
+  <b>Remote desktop and fast file transfer for the PCs in your own home.</b><br>
+  No account, no cloud, no relay server: your PCs talk straight to each other over your own network.
+</p>
 
-## Status
+<p align="center">
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/built%20with-Rust-orange">
+  <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-green">
+  <img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-4f8cff">
+</p>
 
-- Phase 1 (done): devices find each other on the LAN, pair once with a 6-digit code, and open an encrypted connection.
-- Phase 2 (done): send files and folders of any size, with resume after an interruption.
-- Phase 3 (done): view and control a paired PC's screen. Hardware H.264 encoding is picked automatically (NVIDIA, Intel, AMD), with a software fallback.
-- Phase 4: unattended mode for a PC without a monitor. Phase 5: polish.
+<p align="center">
+  <img src="docs/screenshots/main-window.png" alt="The HomeLink main window: this PC's ID and pairing code, and a paired PC with View screen and Send files buttons" width="560">
+</p>
 
-Both PCs must run the same version; a newer one cannot talk to an older one.
+## What it does
 
-## Sending files
+- **Remote screen and control.** See another PC's screen and use it with your mouse and keyboard. The video is H.264, encoded on the graphics card (NVIDIA, Intel Quick Sync or AMD, found automatically), with a software fallback.
+- **Large file transfer.** Send files and whole folders of any size. A transfer that stops continues from where it stopped, and every file is checked after it arrives.
+- **Finds your PCs by itself.** Every PC running HomeLink on the network appears in the list. No IP addresses to type.
+- **Works on a PC with no monitor.** Installed as a service, a PC is reachable from the moment it is switched on, including its sign-in screen, lock screen and "Do you want to allow this app" prompts.
+- **Wake-on-LAN.** Switch on a sleeping or powered-off PC from the list.
+- **Copy and paste** text between the two PCs, choose the picture quality, pick a monitor, send Ctrl+Alt+Del.
+- **Private by design.** PCs are paired once with a 6-digit code. After that every connection is encrypted and only paired PCs are accepted.
 
-In the window, use "Send files..." or "Send folder..." on a paired PC, or drop files on the window.
-Received files go to `Downloads\HomeLink` (changeable in the window).
+<table>
+<tr>
+<td width="250" valign="top"><img src="docs/screenshots/viewer-menu.png" alt="The menu beside a remote screen: control, files, quality, monitor and video figures" width="230"></td>
+<td valign="top">
 
-From a script: `homelink --send <9-digit ID> <path>` sends and exits.
+### While viewing a screen
 
-## Remote screen
+The menu at the left holds everything you need and folds away to a thin strip when you want the whole window for the picture.
 
-"View screen" on a paired PC opens its screen in the window. While the window has the focus, the mouse
-and every key (including the Windows key and Alt+Tab) go to the other PC; Ctrl+Alt+Del stays local.
-Untick "Control mouse and keyboard" to only watch. The PC being viewed shows who is viewing and a Stop button.
+| | |
+|---|---|
+| **Mouse and keyboard** | Untick to only watch |
+| **Full screen** | The menu folds away by itself |
+| **Ctrl + Alt + Del** | Needs HomeLink installed as a service on the other PC |
+| **Send files / folder** | Or drop files anywhere on the window |
+| **Quality** | Light for a slow network, Sharp for the crispest text |
+| **Monitor** | Appears when the other PC has more than one |
 
-- `homelink --view <9-digit ID>` opens straight into that PC's screen; add `--watch-only` to start without control.
-- `homelink --no-remote-input` lets other PCs watch this one but not control it.
-- `homelink --video-selftest` reports which encoder this PC uses and how fast it is.
-- Set `HOMELINK_ENCODER=software` to skip the graphics card's encoder.
+At the bottom: resolution, frames per second, network use, and which encoder the other PC is using.
 
-Limits for now: the primary monitor only, one viewer at a time, and no lock screen or UAC prompts (Phase 4).
+</td>
+</tr>
+</table>
 
-## Build and run
+## Requirements
 
-    cargo build --release
-    target\release\homelink.exe
+- Windows 10 or Windows 11, 64-bit, on every PC
+- The PCs on the same home network. A network cable gives the best result; it was built and tested on cable, Wi-Fi much less
+- Nothing else to install: HomeLink is one self-contained program
 
-Run the same exe on each PC. `homelink --help` lists the options (`--headless`, `--data-dir`, `--port`).
+## Install
 
-## Tests
+### 1. Download
 
-    cargo test
+Get `HomeLink-1.0.0.zip` from the [latest release](../../releases/latest) and unzip it on each PC.
 
-## Going back to an earlier phase
+> Windows may show "Windows protected your PC" the first time, because the program is not signed with a paid certificate. Choose **More info**, then **Run anyway**.
 
-Each finished phase has a tag: `git checkout phase-1-done`, `phase-2-done`, `phase-3-done`.
+### 2. Start it on both PCs
 
-## Unattended PC (Phase 4, not yet confirmed on a second PC)
+Double-click `homelink.exe`. If Windows Firewall asks, allow it on **Private networks**. Within a few seconds each PC shows the other in its list.
 
-On a PC that will run without a monitor, pair it first using the window,
-then run `install.bat` (it asks for administrator permission). That:
+<details>
+<summary>The other PC does not appear</summary>
 
-- copies the program to `C:\Program Files\HomeLink`
-- adds a Windows service that starts with the PC and keeps a HomeLink
-  "agent" running as SYSTEM in the session that owns the screen, so the
-  sign-in screen, lock screen, permission prompts and administrator windows
-  can be seen and controlled
-- moves the PC's identity and pairings to `C:\ProgramData\HomeLink`
-- opens the firewall for the program and turns off sleep on mains power
+- Both PCs must run the same HomeLink version. The version is shown next to the name at the top of the window, and beside each PC in the list. When another PC runs an incompatible version, HomeLink tells you.
+- Run `allow-firewall.bat` on the PC that is missing from the list, and answer **Yes**. It opens the two ports HomeLink uses.
+- Still nothing: type the other PC's IP address in "Add by IP".
+- For anything else, run `diagnose.bat`. It writes `homelink-report.txt` with what it found.
 
-`uninstall.bat` undoes it and keeps the identity and pairings. Pairing needs
-the window, so to pair another PC: uninstall, pair, install again.
+</details>
 
-Logs: `C:\ProgramData\HomeLink\logs` (`service.log`, `homelink.log`).
+### 3. Pair them (once)
 
-Without a monitor Windows usually offers only a small desktop and fast
-capture is unavailable; HomeLink then falls back to a plain screen copy. A
-dummy HDMI/DisplayPort plug gives a normal full-size, fast screen.
+On one PC click **Pair** next to the other PC, and type the 6-digit **pairing code** shown on that other PC. Each code works one time. From then on the two PCs trust each other.
 
-Wake-on-LAN: while a paired PC is online its network card address is noted;
-when it is offline a "Wake up" button appears. The other PC's BIOS must
-allow it (Wake on LAN on, Deep Sleep off) and Windows Fast Startup should
-be off.
+### 4. Use it
 
-## Phase 5 (not yet confirmed on a second PC)
+- **View screen** opens the other PC's screen.
+- **Send files** and **Send folder** copy to the other PC. Received files go to `Downloads\HomeLink` (change it at the bottom of the window).
 
-While viewing a screen:
+## A PC without a monitor
 
-- text copied on either PC can be pasted on the other (text only, up to 4 MB;
-  from this PC it is sent while the viewer window is in front and controlling)
-- "Quality" chooses Light, Normal or Sharpest video
-- "Monitor" appears when the other PC has more than one monitor
-- "Ctrl+Alt+Del" works when the other PC runs HomeLink as a service; the
-  installer turns on Windows' "software secure attention" policy for services
+To reach a PC that runs unattended (a mini PC in a cupboard, a media PC), install HomeLink as a service on it:
 
-Protocol version 4: every PC needs the new program.
+1. Pair it first, using the window, while a monitor is still attached.
+2. Close the window and run `install.bat`. Answer **Yes** when Windows asks for administrator permission.
+
+From now on HomeLink starts with Windows, before anyone signs in. The PC keeps its ID and its pairings.
+
+What `install.bat` does:
+
+| | |
+|---|---|
+| Program | Copied to `C:\Program Files\HomeLink` |
+| Service | "HomeLink", starts automatically, restarts if it ever fails |
+| Firewall | One rule allowing the program |
+| Sleep | Turned off on mains power, so the PC stays reachable |
+| Ctrl+Alt+Del | Windows' "software secure attention" policy is enabled for services |
+
+`uninstall.bat` removes all of it again and keeps the ID and pairings.
+
+Good to know:
+
+- While the service runs there is no window on that PC. To pair another PC or rename it: `uninstall.bat`, use the window, `install.bat` again.
+- To update: run the new version's `install.bat`. It replaces the old one.
+- Files sent to that PC are saved in `C:\Users\Public\Downloads\HomeLink`.
+- **No monitor plugged in at all?** Windows then offers only a small, slow screen. A "dummy" HDMI or DisplayPort plug (a few dollars) gives a normal full-size, fast one.
+
+### Switching the PC on from another room
+
+For "Wake up" to work, set these once on the PC that should wake:
+
+- In the BIOS: **Wake on LAN** on, **Deep Sleep** off. For a PC that should come back after a power cut: **AC Recovery → Power On**.
+- In Windows: turn off **Fast Startup** (Control Panel → Power Options → Choose what the power buttons do).
+- It must be on a network cable, not Wi-Fi.
+
+HomeLink notes the PC's network card address while it is online. When it is offline, a **Wake up** button appears next to it.
+
+## How it works
+
+```
+ PC being used                                    PC being shown
+┌──────────────────────┐                        ┌──────────────────────────┐
+│ window  ◄── decode ◄─┼──── H.264 video ───────┼─ encode ◄── screen capture│
+│ mouse, keyboard ─────┼──── input, clipboard ──┼─► replayed on that PC     │
+│ files ───────────────┼──── file data ─────────┼─► Downloads\HomeLink      │
+└──────────────────────┘   one encrypted link   └──────────────────────────┘
+        ▲  every 2 seconds: "I am here" on the local network  ▲
+```
+
+- **Discovery:** a small broadcast on UDP port 47800. It carries a name and an ID, nothing secret.
+- **Connections:** TCP port 47801, encrypted with the [Noise protocol](https://noiseprotocol.org/) (XX pattern, X25519, ChaCha20-Poly1305).
+- **Pairing:** the 6-digit code is used in a password-authenticated key exchange (SPAKE2), so someone listening on the network cannot learn it or guess it offline. Pairing stores the other PC's public key; later connections are accepted only from stored keys.
+- **Screen:** Desktop Duplication captures the screen only when it changes; Media Foundation encodes it. When the network or the viewer falls behind, frames are skipped instead of queued, so delay does not build up.
+- **Files:** sent in order over their own encrypted connection, resumed from the bytes already received, verified with BLAKE3.
+
+## Security
+
+- HomeLink is made for a **trusted home network**. It does not work across the internet and does not try to.
+- Only paired PCs can connect. A PC installed as a service does not accept new pairings at all.
+- One PC views a screen at a time, and a PC with a window shows who is viewing, with a **Stop** button.
+- The service runs as the Windows SYSTEM account. That is what lets it show the sign-in screen, and it means a paired PC has full control of that PC. Pair only PCs you own.
+- Found a security problem? Please open an issue.
+
+## Limits
+
+- Windows only.
+- Copy and paste carries text, not files or pictures.
+- Decoding on the viewing PC uses the processor; very large screens (above 1440p) may show fewer frames per second there.
+- Sound is not carried.
+
+## Building from source
+
+You need [Rust](https://rustup.rs/) with the MSVC toolchain (Visual Studio Build Tools, "Desktop development with C++").
+
+```
+cargo build --release
+```
+
+The program is `target\release\homelink.exe`. `cargo test` runs the tests; some of them share the real screen between two in-process devices.
+
+| Crate | Purpose |
+|---|---|
+| `homelink-core` | Discovery, pairing, encrypted connections, file transfer, screen session |
+| `homelink-screen` | Screen capture, video encode and decode, input, clipboard |
+| `homelink-app` | The window, the service and the installer |
+
+Useful switches: `homelink --help`, `homelink --version`, `homelink --video-selftest` (which encoder this PC uses, and how fast).
+
+## License
+
+[MIT](LICENSE)

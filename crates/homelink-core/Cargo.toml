@@ -1,12 +1,12 @@
 [package]
 name = "homelink-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
 blake3 = "1.8.9"
-homelink-screen = { version = "0.1.0", path = "../homelink-screen" }
+homelink-screen = { version = "1.0.0", path = "../homelink-screen" }
 if-addrs = "0.16.0"
 rand = "0.10.5"
 serde = { version = "1.0.230", features = ["derive"] }

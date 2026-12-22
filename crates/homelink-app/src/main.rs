@@ -136,6 +136,10 @@ fn parse_args() -> Result<Option<Args>> {
                 };
             }
             "--help" | "-h" => return Ok(None),
+            "--version" | "-V" => {
+                println!("HomeLink {}", homelink_core::proto::VERSION);
+                std::process::exit(0);
+            }
             other => bail!("unknown option: {other}\n\n{USAGE}"),
         }
     }

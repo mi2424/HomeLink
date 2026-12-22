@@ -229,6 +229,9 @@ impl App {
                     if let Some(addr) = peer.addr {
                         line.push_str(&format!("   ·   {}", addr.ip()));
                     }
+                    if let Some(version) = &peer.version {
+                        line.push_str(&format!("   ·   v{version}"));
+                    }
                     ui.label(theme::muted(line).monospace().size(12.5));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -521,7 +524,7 @@ impl eframe::App for App {
                     }
                 }
                 let viewer = self.viewer.get_or_insert_with(|| Viewer::new(view, &ctx, !self.watch_only));
-                viewer.show(ui, &self.node, view);
+                viewer.show(ui, &self.node, view, &snapshot);
                 return;
             }
             None => {
@@ -537,6 +540,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     theme::logo(ui, 30.0);
                     ui.label(theme::bold("HomeLink").size(21.0));
+                    theme::chip(ui, &format!("v{}", homelink_core::proto::VERSION), MUTED);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(theme::muted("Encrypted  ·  home network only").size(12.5));
                     });
