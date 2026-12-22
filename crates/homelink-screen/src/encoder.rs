@@ -7,10 +7,22 @@
 
 use std::mem::ManuallyDrop;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use windows::core::{Interface, GUID, PWSTR};
+use windows::Win32::Foundation::{E_UNEXPECTED, HMODULE, LUID};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
+use windows::Win32::Media::MediaFoundation::{
+    IMFDXGIDeviceManager, MFCreateDXGIDeviceManager, MFT_ENUM_ADAPTER_LUID,
+    MFT_MESSAGE_SET_D3D_MANAGER,
+};
 use windows::Win32::Media::MediaFoundation::{
     eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High, ICodecAPI, IMFActivate,
     IMFMediaEventGenerator, IMFShutdown, IMFTransform, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
@@ -70,8 +82,55 @@ pub struct Encoder {
     wanted: u32,
     config: EncoderConfig,
     parameter_sets: Vec<u8>,
+    /// Kept alive for as long as the encoder uses the graphics device.
+    _device_manager: Option<IMFDXGIDeviceManager>,
     pub name: String,
     pub hardware: bool,
+    /// Whether the encoder was given a graphics device to work on.
+    pub with_device: bool,
+    /// Encoders that were tried before this one and why each was rejected.
+    pub rejected: Vec<String>,
+}
+
+/// The encoder that worked last time in this process, tried first next time
+/// so a new viewer does not wait for the failing ones again.
+static LAST_GOOD: Mutex<Option<(String, bool)>> = Mutex::new(None);
+
+/// A graphics device for the encoder, on the adapter the encoder belongs to.
+fn device_manager(activate: &IMFActivate) -> Result<IMFDXGIDeviceManager> {
+    unsafe {
+        let luid = activate.GetUINT64(&MFT_ENUM_ADAPTER_LUID).ok();
+        tracing::debug!(?luid, "graphics adapter named by the encoder");
+        let adapter: Option<IDXGIAdapter1> = luid.and_then(|luid| {
+            let luid = LUID { LowPart: luid as u32, HighPart: (luid >> 32) as i32 };
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().ok()?;
+            factory.EnumAdapterByLuid(luid).ok()
+        });
+        let mut device: Option<ID3D11Device> = None;
+        let flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        match &adapter {
+            Some(adapter) => D3D11CreateDevice(
+                adapter, D3D_DRIVER_TYPE_UNKNOWN, HMODULE::default(), flags, None,
+                D3D11_SDK_VERSION, Some(&mut device), None, None,
+            ),
+            None => D3D11CreateDevice(
+                None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), flags, None,
+                D3D11_SDK_VERSION, Some(&mut device), None, None,
+            ),
+        }
+        .context("cannot create a graphics device for it")?;
+        let device = device.ok_or_else(|| anyhow!("no graphics device"))?;
+        // The encoder uses the device from its own threads.
+        if let Ok(threads) = device.cast::<ID3D11Multithread>() {
+            let _ = threads.SetMultithreadProtected(true);
+        }
+        let mut token = 0u32;
+        let mut manager: Option<IMFDXGIDeviceManager> = None;
+        MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
+        let manager = manager.ok_or_else(|| anyhow!("no device manager"))?;
+        manager.ResetDevice(&device, token)?;
+        Ok(manager)
+    }
 }
 
 fn friendly_name(activate: &IMFActivate) -> String {
@@ -121,17 +180,41 @@ impl Encoder {
             candidates(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)
         };
         let software = candidates(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER);
-        let mut problems = Vec::new();
-        for (activate, is_hardware) in hardware.iter().map(|a| (a, true)).chain(software.iter().map(|a| (a, false))) {
+        // Each graphics card encoder is tried two ways: fed from ordinary
+        // memory, and with a graphics device of its own. Drivers differ in
+        // which of the two they accept.
+        let mut attempts: Vec<(&IMFActivate, String, bool, bool)> = Vec::new();
+        for activate in &hardware {
             let name = friendly_name(activate);
-            match Self::open(activate, &name, is_hardware, config).and_then(Self::proven) {
-                Ok(encoder) => {
-                    tracing::info!(encoder = %name, hardware = is_hardware, "video encoder selected");
+            attempts.push((activate, name.clone(), true, false));
+            attempts.push((activate, name, true, true));
+        }
+        for activate in &software {
+            attempts.push((activate, friendly_name(activate), false, false));
+        }
+        // HOMELINK_ENCODER=device tries the "with a graphics device" way first.
+        if std::env::var("HOMELINK_ENCODER").is_ok_and(|v| v.eq_ignore_ascii_case("device")) {
+            attempts.sort_by_key(|a| !a.3);
+        }
+        let last_good = LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((name, with_device)) = last_good {
+            // Stable: everything else keeps its order.
+            attempts.sort_by_key(|a| !(a.1 == name && a.3 == with_device));
+        }
+
+        let mut problems = Vec::new();
+        for (activate, name, is_hardware, with_device) in attempts {
+            let how = if with_device { " (with a graphics device)" } else { "" };
+            match Self::open(activate, &name, is_hardware, with_device, config).and_then(Self::proven) {
+                Ok(mut encoder) => {
+                    tracing::info!(encoder = %name, hardware = is_hardware, with_device, "video encoder selected");
+                    *LAST_GOOD.lock().unwrap_or_else(|e| e.into_inner()) = Some((name, with_device));
+                    encoder.rejected = problems;
                     return Ok(encoder);
                 }
                 Err(e) => {
-                    tracing::warn!("encoder {name} is not usable: {e:#}");
-                    problems.push(format!("{name}: {e:#}"));
+                    tracing::warn!("encoder {name}{how} is not usable: {e:#}");
+                    problems.push(format!("{name}{how}: {e:#}"));
                     // Free the failed encoder before trying the next one.
                     unsafe {
                         let _ = activate.ShutdownObject();
@@ -142,7 +225,13 @@ impl Encoder {
         bail!("no working H.264 encoder on this PC ({})", problems.join("; "))
     }
 
-    fn open(activate: &IMFActivate, name: &str, hardware: bool, config: EncoderConfig) -> Result<Self> {
+    fn open(
+        activate: &IMFActivate,
+        name: &str,
+        hardware: bool,
+        with_device: bool,
+        config: EncoderConfig,
+    ) -> Result<Self> {
         unsafe {
             let transform: IMFTransform = activate.ActivateObject().context("cannot be started")?;
             let attributes = transform.GetAttributes().ok();
@@ -157,6 +246,15 @@ impl Encoder {
                 }
                 let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
             }
+            let manager = if with_device {
+                let manager = device_manager(activate)?;
+                transform
+                    .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)
+                    .context("refused the graphics device")?;
+                Some(manager)
+            } else {
+                None
+            };
 
             // Encoder options. Each is best effort: encoders differ in what they accept.
             let codec = transform.cast::<ICodecAPI>().ok();
@@ -216,8 +314,11 @@ impl Encoder {
                 wanted: 0,
                 config,
                 parameter_sets: Vec::new(),
+                _device_manager: manager,
                 name: name.to_string(),
                 hardware,
+                with_device,
+                rejected: Vec::new(),
             };
             encoder.read_parameter_sets();
             Ok(encoder)
@@ -272,7 +373,7 @@ impl Encoder {
         let sample = mf::sample_from(nv12, ts_us as i64 * 10, duration)?;
 
         if self.events.is_none() {
-            unsafe { self.transform.ProcessInput(0, &sample, 0)? };
+            unsafe { self.transform.ProcessInput(0, &sample, 0).context("the encoder refused a frame")? };
             while let Some(frame) = self.pull()? {
                 out.push(frame);
             }
@@ -288,7 +389,7 @@ impl Encoder {
                 Event::HaveOutput => out.extend(self.pull()?),
             }
         }
-        unsafe { self.transform.ProcessInput(0, &sample, 0)? };
+        unsafe { self.transform.ProcessInput(0, &sample, 0).context("the encoder refused a frame")? };
         self.wanted -= 1;
 
         let deadline = Instant::now() + Duration::from_millis(200);
@@ -330,6 +431,7 @@ impl Encoder {
     /// Takes one encoded frame out of the encoder, if it has one.
     fn pull(&mut self) -> Result<Option<EncodedFrame>> {
         unsafe {
+            let mut format_changed = false;
             for _ in 0..2 {
                 let info = self.transform.GetOutputStreamInfo(0)?;
                 let provides = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
@@ -374,8 +476,16 @@ impl Encoder {
                         let refined = self.transform.GetOutputAvailableType(0, 0)?;
                         self.transform.SetOutputType(0, &refined, 0)?;
                         self.read_parameter_sets();
+                        format_changed = true;
                     }
-                    Err(e) => bail!("encoding failed: {e}"),
+                    // After a format change some event-driven encoders hand the
+                    // frame over at once and others announce it again first.
+                    // The second kind answers "unexpected" here; the frame
+                    // then comes with the next announcement.
+                    Err(e) if format_changed && self.events.is_some() && e.code() == E_UNEXPECTED => {
+                        return Ok(None);
+                    }
+                    Err(e) => bail!("taking the encoded frame failed: {e}"),
                 }
             }
             Ok(None)

@@ -17,6 +17,9 @@ pub struct Report {
     pub adapter: String,
     pub encoder: String,
     pub hardware: bool,
+    pub with_device: bool,
+    /// Encoders tried first and why each was not used.
+    pub rejected: Vec<String>,
     pub seconds: f64,
     pub captured: u32,
     pub encoded: u32,
@@ -32,12 +35,16 @@ pub struct Report {
 impl Report {
     pub fn lines(&self) -> Vec<String> {
         let per = |total: f64, n: u32| total / n.max(1) as f64;
-        vec![
-            format!("screen: {}x{} on {}", self.width, self.height, self.adapter),
+        let mut lines = vec![format!("screen: {}x{} on {}", self.width, self.height, self.adapter)];
+        for problem in &self.rejected {
+            lines.push(format!("not usable: {problem}"));
+        }
+        lines.extend([
             format!(
-                "encoder: {} ({})",
+                "encoder: {} ({}{})",
                 self.encoder,
-                if self.hardware { "hardware" } else { "software" }
+                if self.hardware { "hardware" } else { "software" },
+                if self.with_device { ", with a graphics device" } else { "" }
             ),
             format!(
                 "{} frames encoded and {} decoded in {:.1} s = {:.0} fps, {:.1} Mbit/s",
@@ -53,7 +60,8 @@ impl Report {
                 per(self.encode_ms, self.encoded),
                 per(self.decode_ms, self.decoded)
             ),
-        ]
+        ]);
+        lines
     }
 }
 
@@ -71,6 +79,8 @@ pub fn run(duration: Duration) -> Result<Report> {
         adapter: capturer.adapter_name.clone(),
         encoder: encoder.name.clone(),
         hardware: encoder.hardware,
+        with_device: encoder.with_device,
+        rejected: encoder.rejected.clone(),
         seconds: 0.0,
         captured: 0,
         encoded: 0,
