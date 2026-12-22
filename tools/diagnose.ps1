@@ -101,7 +101,7 @@ if (Test-Path $exe) {
     Run-Test 'Test 1: without a window' 'diag-headless' @('--headless') 5 $false
     Run-Test 'Test 2: window, wgpu renderer' 'diag-wgpu' @('--renderer', 'wgpu') 8 $false
     Run-Test 'Test 3: screen video (capture, encode, decode)' 'diag-video' @('--video-selftest') 12 $false
-    Run-Test 'Test 4: window, default renderer' 'diag-auto' @() 10 $true
+    Run-Test 'Test 4: window, default renderer' 'diag-auto' @() 10 $false
 }
 
 Section 'Recent Windows error log entries for homelink'
