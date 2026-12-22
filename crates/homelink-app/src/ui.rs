@@ -9,19 +9,34 @@ use eframe::egui::{self, Color32, RichText};
 use homelink_core::proto::DEFAULT_TCP_PORT;
 use homelink_core::{node, util, Command, NodeHandle, NodeOptions, PeerView, SessionState};
 
+use crate::{report, RendererChoice};
+
 const GREEN: Color32 = Color32::from_rgb(46, 160, 67);
 const GRAY: Color32 = Color32::from_rgb(130, 130, 130);
 const RED: Color32 = Color32::from_rgb(218, 54, 51);
 
-pub fn run(runtime: tokio::runtime::Runtime, options: NodeOptions) -> Result<()> {
+pub fn run(
+    runtime: tokio::runtime::Runtime,
+    options: NodeOptions,
+    choice: RendererChoice,
+) -> Result<()> {
+    let renderer = match choice {
+        RendererChoice::Glow => eframe::Renderer::Glow,
+        RendererChoice::Auto | RendererChoice::Wgpu => eframe::Renderer::Wgpu,
+    };
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("HomeLink")
             .with_inner_size([540.0, 660.0])
             .with_min_inner_size([420.0, 420.0]),
+        renderer,
         ..Default::default()
     };
-    eframe::run_native(
+    // Older graphics chips cannot run the first renderer. Until the first frame
+    // is on screen, a failure restarts the app with the OpenGL one instead.
+    report::allow_renderer_switch(choice == RendererChoice::Auto);
+    tracing::info!(?renderer, "opening the window");
+    let result = eframe::run_native(
         "HomeLink",
         native,
         Box::new(move |cc| {
@@ -30,6 +45,7 @@ pub fn run(runtime: tokio::runtime::Runtime, options: NodeOptions) -> Result<()>
             let node = runtime
                 .block_on(node::start(options, Arc::new(move || ctx.request_repaint())))?;
             Ok(Box::new(App {
+                first_frame: true,
                 node,
                 _runtime: runtime,
                 pair_codes: HashMap::new(),
@@ -38,11 +54,21 @@ pub fn run(runtime: tokio::runtime::Runtime, options: NodeOptions) -> Result<()>
                 add_error: None,
             }))
         }),
-    )
-    .map_err(|e| anyhow!("cannot open the window: {e}"))
+    );
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            tracing::error!("window failed with {renderer:?}: {e}");
+            if report::take_renderer_switch() && report::restart_with_glow() {
+                return Ok(());
+            }
+            Err(anyhow!("The window could not be opened: {e}"))
+        }
+    }
 }
 
 struct App {
+    first_frame: bool,
     node: NodeHandle,
     /// Keeps the background tasks alive for as long as the window exists.
     _runtime: tokio::runtime::Runtime,
@@ -216,6 +242,12 @@ impl App {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.first_frame {
+            self.first_frame = false;
+            // The renderer works, so later failures are real errors.
+            report::allow_renderer_switch(false);
+            tracing::info!("window is up");
+        }
         let snapshot = self.node.snapshot();
         // Forget half-typed codes for devices that are gone or already paired.
         self.pair_codes
