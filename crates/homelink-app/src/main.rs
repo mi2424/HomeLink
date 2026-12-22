@@ -5,6 +5,7 @@ mod headless;
 mod install;
 mod report;
 mod service;
+mod theme;
 mod ui;
 mod viewer;
 

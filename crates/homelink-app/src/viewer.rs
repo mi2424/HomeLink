@@ -1,11 +1,16 @@
 //! The remote screen view: draws the other PC's screen and sends this PC's
 //! mouse and keyboard to it.
 
-use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, RichText, Sense};
+use eframe::egui::{self, Color32, CursorIcon, Pos2, Rect, Sense};
 use homelink_core::screen::{ScreenView, ViewStatus};
 use homelink_core::{Command, NodeHandle};
 use homelink_screen::input::InputEvent;
 use homelink_screen::keyhook;
+
+use crate::theme::{self, AMBER, GREEN, MUTED, RED};
+
+const MENU_WIDTH: f32 = 236.0;
+const MENU_CLOSED_WIDTH: f32 = 44.0;
 
 pub struct Viewer {
     peer_id: String,
@@ -17,9 +22,11 @@ pub struct Viewer {
     held: Vec<u8>,
     /// 0 = light on the network, 1 = normal, 2 = sharpest.
     quality: u8,
+    /// The menu at the left, open or folded to a narrow strip.
+    menu_open: bool,
 }
 
-const QUALITIES: [&str; 3] = ["Light", "Normal", "Sharpest"];
+const QUALITIES: [&str; 3] = ["Light", "Normal", "Sharp"];
 
 fn cursor_icon(kind: &str) -> CursorIcon {
     match kind {
@@ -68,6 +75,7 @@ impl Viewer {
             fullscreen: false,
             held: Vec::new(),
             quality: 1,
+            menu_open: true,
         }
     }
 
@@ -82,67 +90,146 @@ impl Viewer {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, node: &NodeHandle, view: &ScreenView) {
-        let state = view.state();
-        let ctx = ui.ctx().clone();
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+        // Full screen is for the picture; the menu folds away and can be reopened.
+        if on {
+            self.menu_open = false;
+        }
+    }
 
-        ui.horizontal(|ui| {
-            if ui.button("< Back").clicked() {
+    /// The folded menu: just enough to get back.
+    fn menu_strip(&mut self, ui: &mut egui::Ui, node: &NodeHandle) {
+        ui.vertical_centered(|ui| {
+            if ui.add(theme::quiet("»")).on_hover_text("Open the menu").clicked() {
+                self.menu_open = true;
+            }
+            if ui.add(theme::quiet("‹")).on_hover_text("Back to the list").clicked() {
                 node.send(Command::CloseScreen);
             }
-            ui.label(RichText::new(&view.peer_name).strong());
-            ui.separator();
-            ui.checkbox(&mut self.control, "Control mouse and keyboard");
-            let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
-            if ui.button(label).clicked() {
-                self.fullscreen = !self.fullscreen;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-            }
-            if state.status == ViewStatus::Live {
-                if state.monitors > 1 {
-                    let mut chosen = state.monitor;
-                    egui::ComboBox::from_id_salt("monitor")
-                        .selected_text(format!("Monitor {}", state.monitor + 1))
-                        .width(90.0)
-                        .show_ui(ui, |ui| {
-                            for index in 0..state.monitors {
-                                ui.selectable_value(&mut chosen, index, format!("Monitor {}", index + 1));
-                            }
-                        });
-                    if chosen != state.monitor {
-                        self.release_buttons(view);
-                        view.select_monitor(chosen);
-                    }
-                }
-                let mut quality = self.quality;
-                egui::ComboBox::from_id_salt("quality")
-                    .selected_text(format!("Quality: {}", QUALITIES[quality as usize]))
-                    .width(130.0)
-                    .show_ui(ui, |ui| {
-                        for (level, name) in QUALITIES.iter().enumerate() {
-                            ui.selectable_value(&mut quality, level as u8, *name);
-                        }
-                    });
-                if quality != self.quality {
-                    self.quality = quality;
-                    view.set_quality(quality);
-                }
-                if self.control
-                    && ui.button("Ctrl+Alt+Del").on_hover_text("Works when HomeLink is installed (install.bat) on the other PC").clicked()
-                {
-                    view.send_ctrl_alt_del();
-                }
-                ui.separator();
-                ui.label(
-                    RichText::new(format!(
-                        "{}x{}  ·  {:.0} fps  ·  {:.1} Mbit/s  ·  {}",
-                        state.width, state.height, state.fps, state.mbit_per_sec, state.encoder
-                    ))
-                    .weak(),
-                );
+            if self.fullscreen && ui.add(theme::quiet("⛶")).on_hover_text("Exit full screen").clicked() {
+                self.set_fullscreen(&ui.ctx().clone(), false);
             }
         });
-        ui.add_space(2.0);
+    }
+
+    fn menu(&mut self, ui: &mut egui::Ui, node: &NodeHandle, view: &ScreenView, state: &homelink_core::screen::ViewState) {
+        let ctx = ui.ctx().clone();
+        let live = state.status == ViewStatus::Live;
+        let wide = |ui: &mut egui::Ui, button: egui::Button<'static>| {
+            ui.add_sized([ui.available_width(), 32.0], button)
+        };
+
+        ui.horizontal(|ui| {
+            if ui.add(theme::quiet("‹  Back")).clicked() {
+                node.send(Command::CloseScreen);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(theme::quiet("«")).on_hover_text("Fold the menu away").clicked() {
+                    self.menu_open = false;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            theme::pc_icon(ui, 38.0, if live { GREEN } else { MUTED });
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.label(theme::bold(&view.peer_name).size(15.0));
+                match &state.status {
+                    ViewStatus::Live => theme::chip(ui, "Live", GREEN),
+                    ViewStatus::Connecting => theme::chip(ui, "Connecting", AMBER),
+                    ViewStatus::Unavailable(_) => theme::chip(ui, "No picture", AMBER),
+                    ViewStatus::Ended(_) => theme::chip(ui, "Ended", RED),
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+        theme::section(ui, "Control");
+        ui.checkbox(&mut self.control, "Mouse and keyboard");
+        let label = if self.fullscreen { "Exit full screen" } else { "Full screen" };
+        if wide(ui, egui::Button::new(label)).clicked() {
+            self.set_fullscreen(&ctx, !self.fullscreen);
+        }
+        if ui
+            .add_enabled_ui(live && self.control, |ui| wide(ui, egui::Button::new("Ctrl + Alt + Del")))
+            .inner
+            .on_hover_text("Works when HomeLink is installed (install.bat) on the other PC")
+            .clicked()
+        {
+            view.send_ctrl_alt_del();
+        }
+
+        ui.add_space(12.0);
+        theme::section(ui, "Quality");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding.x = 2.0;
+            let width = (ui.available_width() - 8.0) / 3.0;
+            for (level, name) in QUALITIES.iter().enumerate() {
+                let button = theme::choice(name, self.quality == level as u8);
+                if ui.add_sized([width, 30.0], button).clicked() && self.quality != level as u8 {
+                    self.quality = level as u8;
+                    view.set_quality(self.quality);
+                }
+            }
+        });
+
+        if state.monitors > 1 {
+            ui.add_space(12.0);
+            theme::section(ui, "Monitor");
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for index in 0..state.monitors {
+                    let button = theme::choice(&(index + 1).to_string(), state.monitor == index);
+                    if ui.add_sized([40.0, 30.0], button).clicked() && state.monitor != index {
+                        self.release_buttons(view);
+                        view.select_monitor(index);
+                    }
+                }
+            });
+        }
+
+        // Figures at the bottom, out of the way.
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            if live {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                // Some drivers put a stray character before the (R) sign.
+                let encoder = state.encoder.replace('Â', "").replace(" MFT", "");
+                ui.label(theme::muted(encoder).size(12.0));
+                ui.label(theme::muted(format!("{:.1} Mbit/s", state.mbit_per_sec)).size(12.5));
+                ui.label(theme::muted(format!("{:.0} frames per second", state.fps)).size(12.5));
+                ui.label(theme::muted(format!("{} × {}", state.width, state.height)).size(12.5));
+                theme::section(ui, "Video");
+            }
+        });
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, node: &NodeHandle, view: &ScreenView) {
+        let state = view.state();
+        let side = egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(if self.menu_open { 14 } else { 4 }));
+        let width = if self.menu_open { MENU_WIDTH } else { MENU_CLOSED_WIDTH };
+        egui::Panel::left(if self.menu_open { "viewer-menu" } else { "viewer-menu-strip" })
+            .exact_size(width)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(side)
+            .show(ui, |ui| {
+                if self.menu_open {
+                    self.menu(ui, node, view, &state);
+                } else {
+                    self.menu_strip(ui, node);
+                }
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::from_rgb(6, 7, 10)))
+            .show(ui, |ui| self.picture(ui, view, &state));
+    }
+
+    fn picture(&mut self, ui: &mut egui::Ui, view: &ScreenView, state: &homelink_core::screen::ViewState) {
+        let ctx = ui.ctx().clone();
 
         // Upload the newest picture, if there is one.
         let ready = view.with_picture(|picture| {
@@ -164,7 +251,6 @@ impl Viewer {
         });
 
         let space = ui.available_rect_before_wrap();
-        ui.painter().rect_filled(space, 0.0, Color32::from_gray(16));
         let live = state.status == ViewStatus::Live && ready;
         let mut picture_rect = None;
         if let (true, Some(texture)) = (ready, &self.texture) {
