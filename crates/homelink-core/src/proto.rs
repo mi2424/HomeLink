@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 pub const APP_TAG: &str = "homelink";
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Raised whenever devices of different versions could no longer talk to each other.
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const DISCOVERY_PORT: u16 = 47800;
 pub const DEFAULT_TCP_PORT: u16 = 47801;
 
@@ -27,6 +28,8 @@ pub enum Intent {
     Pair,
     /// Open a session; allowed only for paired devices.
     Session,
+    /// Send files; allowed only for paired devices. One connection per transfer.
+    Transfer,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -42,4 +45,21 @@ pub enum Msg {
     Ping { n: u64 },
     Pong { n: u64 },
     Bye,
+
+    // File transfer. The sender drives; the receiver answers FileStart and FileEnd.
+    /// First message of a transfer: how much is coming, and a short name for it.
+    TransferStart { files: u64, bytes: u64, label: String },
+    /// A folder to create (so empty folders arrive too).
+    Dir { path: String },
+    /// A file is about to be sent. `path` is relative and uses `/`.
+    FileStart { path: String, size: u64, mtime: u64 },
+    /// Receiver's answer: send from this offset. Equal to the size if it already has the file.
+    FileResume { offset: u64 },
+    /// All data of the file was sent. `hash` is BLAKE3 of the bytes sent on this connection.
+    FileEnd { hash: String },
+    FileOk,
+    /// Sent by the sender after the last file and echoed by the receiver.
+    TransferDone,
+    /// The sender is stopping the transfer.
+    Cancel,
 }

@@ -6,6 +6,9 @@ pub mod pairing;
 pub mod proto;
 pub mod secure;
 pub mod store;
+pub mod transfer;
 pub mod util;
 
-pub use node::{Command, NodeHandle, NodeOptions, PeerView, SessionState, Snapshot};
+pub use node::{
+    Command, NodeHandle, NodeOptions, PeerView, SessionState, Snapshot, TransferState, TransferView,
+};

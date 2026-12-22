@@ -6,6 +6,10 @@ members = ["crates/homelink-core", "crates/homelink-app"]
 version = "0.1.0"
 edition = "2021"
 
+# Optimise dependencies in debug builds too; unoptimised encryption is far too slow to test with.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 opt-level = 3
 lto = "thin"
