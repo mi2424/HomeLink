@@ -69,7 +69,7 @@ mod tests {
         assert!(parse_beacon(b"not json").is_none());
         assert!(parse_beacon(br#"{"app":"other","v":3,"id":"1","name":"x","port":1}"#).is_none());
         assert!(parse_beacon(br#"{"app":"homelink","v":99,"id":"1","name":"x","port":1}"#).is_none());
-        let ok = parse_beacon(br#"{"app":"homelink","v":3,"id":"123","name":"pc","port":47801}"#);
+        let ok = parse_beacon(br#"{"app":"homelink","v":4,"id":"123","name":"pc","port":47801}"#);
         assert_eq!(ok.unwrap().port, 47801);
     }
 

@@ -21,7 +21,9 @@ const QUEUE: usize = 3;
 
 pub enum HostEvent {
     /// Sent before the first frame, and again if the resolution changes.
-    Started { width: u32, height: u32, fps: u32, encoder: String },
+    Started { width: u32, height: u32, fps: u32, encoder: String, monitors: u32, monitor: u32 },
+    /// Text was copied on this PC.
+    Clipboard(String),
     Frame(EncodedFrame),
     Cursor(&'static str),
     /// The screen cannot be shared right now (for example a locked PC). The
@@ -29,11 +31,27 @@ pub enum HostEvent {
     Unavailable(String),
 }
 
+/// What the viewer can choose.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Choices {
+    /// 0 = the primary monitor.
+    pub monitor: u32,
+    /// 0 = light, 1 = normal, 2 = sharpest.
+    pub quality: u8,
+}
+
+impl Default for Choices {
+    fn default() -> Self {
+        Self { monitor: 0, quality: 1 }
+    }
+}
+
 pub struct Host {
     pub events: mpsc::Receiver<HostEvent>,
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     screen: Arc<Mutex<ScreenRect>>,
+    choices: Arc<Mutex<Choices>>,
 }
 
 /// The parts of a running host that other tasks need while the video events
@@ -42,12 +60,22 @@ pub struct Host {
 pub struct HostControl {
     keyframe: Arc<AtomicBool>,
     screen: Arc<Mutex<ScreenRect>>,
+    choices: Arc<Mutex<Choices>>,
 }
 
 impl HostControl {
     /// Asks for a frame that can be decoded on its own.
     pub fn request_keyframe(&self) {
         self.keyframe.store(true, Ordering::Relaxed);
+    }
+
+    /// Switches to another monitor. Sharing restarts within a moment.
+    pub fn select_monitor(&self, monitor: u32) {
+        self.choices.lock().unwrap_or_else(|e| e.into_inner()).monitor = monitor.min(15);
+    }
+
+    pub fn set_quality(&self, quality: u8) {
+        self.choices.lock().unwrap_or_else(|e| e.into_inner()).quality = quality.min(2);
     }
 
     /// Where the shared monitor is on the desktop, for placing the mouse.
@@ -58,7 +86,7 @@ impl HostControl {
 
 impl Host {
     pub fn control(&self) -> HostControl {
-        HostControl { keyframe: self.keyframe.clone(), screen: self.screen.clone() }
+        HostControl { keyframe: self.keyframe.clone(), screen: self.screen.clone(), choices: self.choices.clone() }
     }
 
     pub fn start() -> Self {
@@ -66,12 +94,13 @@ impl Host {
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe = Arc::new(AtomicBool::new(false));
         let screen = Arc::new(Mutex::new(ScreenRect::default()));
-        let shared = (stop.clone(), keyframe.clone(), screen.clone());
+        let choices = Arc::new(Mutex::new(Choices::default()));
+        let shared = (stop.clone(), keyframe.clone(), screen.clone(), choices.clone());
         std::thread::Builder::new()
             .name("screen-host".into())
-            .spawn(move || run(tx, shared.0, shared.1, shared.2))
+            .spawn(move || run(tx, shared.0, shared.1, shared.2, shared.3))
             .expect("cannot start the screen sharing thread");
-        Self { events, stop, keyframe, screen }
+        Self { events, stop, keyframe, screen, choices }
     }
 
 }
@@ -87,6 +116,7 @@ fn run(
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     screen: Arc<Mutex<ScreenRect>>,
+    choices: Arc<Mutex<Choices>>,
 ) {
     // Windows sleeps in 15 ms steps by default; 1 ms keeps the frame pacing even.
     unsafe {
@@ -94,8 +124,10 @@ fn run(
     }
     let mut reported = String::new();
     while !stop.load(Ordering::Relaxed) && !tx.is_closed() {
-        match share(&tx, &stop, &keyframe, &screen) {
-            Ok(()) => break,
+        match share(&tx, &stop, &keyframe, &screen, &choices) {
+            Ok(Ended::Stopped) => break,
+            // The viewer chose another monitor or quality: start again at once.
+            Ok(Ended::NewChoices) => reported.clear(),
             Err(e) => {
                 // Typical causes: the lock screen, a UAC prompt, a resolution
                 // change. Capture is set up again from scratch.
@@ -114,21 +146,26 @@ fn run(
     }
 }
 
+enum Ended {
+    Stopped,
+    NewChoices,
+}
+
 /// Attaches this thread to the desktop that is showing and starts capturing it.
-fn open_capture() -> Result<(Capturer, Option<String>)> {
+fn open_capture(monitor: u32) -> Result<(Capturer, Option<String>)> {
     let showing = desktop::follow();
-    Ok((Capturer::new()?, showing))
+    Ok((Capturer::open(monitor as usize)?, showing))
 }
 
 /// The same, patiently: while Windows switches desktops capture is refused
 /// for a moment.
-fn reopen_capture(stop: &AtomicBool) -> Result<(Capturer, Option<String>)> {
+fn reopen_capture(stop: &AtomicBool, monitor: u32) -> Result<(Capturer, Option<String>)> {
     let mut last = None;
     for _ in 0..40 {
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        match open_capture() {
+        match open_capture(monitor) {
             Ok(opened) => return Ok(opened),
             Err(e) => last = Some(e),
         }
@@ -143,21 +180,31 @@ fn share(
     stop: &AtomicBool,
     keyframe: &AtomicBool,
     screen: &Mutex<ScreenRect>,
-) -> Result<()> {
-    let (mut capturer, mut showing) = open_capture()?;
+    choices: &Mutex<Choices>,
+) -> Result<Ended> {
+    let chosen = *choices.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut capturer, mut showing) = open_capture(chosen.monitor)?;
+    let mut clipboard_checked = Instant::now();
     let mut desktop_checked = Instant::now();
     // Encoders need even sizes; an odd last row or column is dropped.
     let (w, h) = (capturer.width & !1, capturer.height & !1);
-    let mut encoder = Encoder::open_best(EncoderConfig::for_screen(w, h, FPS))?;
+    let mut encoder = Encoder::open_best(EncoderConfig::for_screen(w, h, FPS).with_quality(chosen.quality))?;
     *screen.lock().unwrap_or_else(|e| e.into_inner()) = ScreenRect {
         left: capturer.desktop.left,
         top: capturer.desktop.top,
         right: capturer.desktop.right,
         bottom: capturer.desktop.bottom,
     };
-    let started = HostEvent::Started { width: w, height: h, fps: FPS, encoder: encoder.name.clone() };
+    let started = HostEvent::Started {
+        width: w,
+        height: h,
+        fps: FPS,
+        encoder: encoder.name.clone(),
+        monitors: capturer.monitors,
+        monitor: capturer.monitor,
+    };
     if tx.blocking_send(started).is_err() {
-        return Ok(());
+        return Ok(Ended::Stopped);
     }
 
     let mut nv12 = vec![0u8; nv12_len(w as usize, h as usize)];
@@ -170,7 +217,16 @@ fn share(
 
     while !stop.load(Ordering::Relaxed) {
         if tx.is_closed() {
-            return Ok(());
+            return Ok(Ended::Stopped);
+        }
+        if *choices.lock().unwrap_or_else(|e| e.into_inner()) != chosen {
+            return Ok(Ended::NewChoices);
+        }
+        if clipboard_checked.elapsed() > Duration::from_millis(300) {
+            clipboard_checked = Instant::now();
+            if let Some(text) = crate::clipboard::changed_text() {
+                let _ = tx.try_send(HostEvent::Clipboard(text));
+            }
         }
         let shape = cursor_kind();
         if shape != cursor {
@@ -209,7 +265,7 @@ fn share(
         }
         if lost {
             drop(capturer);
-            (capturer, showing) = reopen_capture(stop)?;
+            (capturer, showing) = reopen_capture(stop, chosen.monitor)?;
             if (capturer.width & !1, capturer.height & !1) != (w, h) {
                 bail!("the screen size changed");
             }
@@ -229,9 +285,9 @@ fn share(
                 need_key = false;
             }
             if tx.blocking_send(HostEvent::Frame(frame)).is_err() {
-                return Ok(());
+                return Ok(Ended::Stopped);
             }
         }
     }
-    Ok(())
+    Ok(Ended::Stopped)
 }

@@ -7,19 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, Align, Layout, RichText};
 use homelink_core::proto::DEFAULT_TCP_PORT;
 use homelink_core::{
     node, util, Command, NodeHandle, NodeOptions, PeerView, SessionState, Snapshot, TransferState,
     TransferView,
 };
 
+use crate::theme::{self, ACCENT, AMBER, GREEN, MUTED, RED};
 use crate::viewer::Viewer;
 use crate::{report, RendererChoice};
-
-const GREEN: Color32 = Color32::from_rgb(46, 160, 67);
-const GRAY: Color32 = Color32::from_rgb(130, 130, 130);
-const RED: Color32 = Color32::from_rgb(218, 54, 51);
 
 /// What the window does about remote screens when it opens.
 #[derive(Default)]
@@ -53,8 +50,8 @@ pub fn run(
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("HomeLink")
-            .with_inner_size([560.0, 720.0])
-            .with_min_inner_size([440.0, 420.0])
+            .with_inner_size([600.0, 780.0])
+            .with_min_inner_size([480.0, 460.0])
             .with_drag_and_drop(true),
         renderer,
         ..Default::default()
@@ -68,6 +65,7 @@ pub fn run(
         native,
         Box::new(move |cc| {
             // The node wakes the window whenever a device appears or a state changes.
+            theme::apply(&cc.egui_ctx);
             let ctx = cc.egui_ctx.clone();
             let node = runtime
                 .block_on(node::start(options, Arc::new(move || ctx.request_repaint())))?;
@@ -157,116 +155,135 @@ fn open_in_explorer(path: &Path) {
     }
 }
 
-fn status_dot(ui: &mut egui::Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 5.0, color);
-}
-
-fn group<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::group(ui.style())
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
+/// A large number shown in groups, under a small caption.
+fn big_number(ui: &mut egui::Ui, caption: &str, digits: &str, color: egui::Color32) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        theme::section(ui, caption);
+        ui.label(RichText::new(digits).monospace().size(26.0).color(color));
+    });
 }
 
 impl App {
     fn this_device(&mut self, ui: &mut egui::Ui, name: &str, id: &str, code: Option<&str>) {
-        group(ui, |ui| {
-            ui.label(RichText::new("This PC").strong());
-            ui.add_space(4.0);
+        theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Name:");
-                match &mut self.rename {
-                    Some(text) => {
-                        ui.add(egui::TextEdit::singleline(text).desired_width(180.0));
-                        if ui.button("Save").clicked() {
-                            self.node.send(Command::Rename { name: text.clone() });
-                            self.rename = None;
-                        } else if ui.button("Cancel").clicked() {
-                            self.rename = None;
+                theme::pc_icon(ui, 40.0, ACCENT);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    theme::section(ui, "This PC");
+                    match &mut self.rename {
+                        Some(text) => {
+                            let mut close = false;
+                            ui.horizontal(|ui| {
+                                ui.add(egui::TextEdit::singleline(text).desired_width(180.0));
+                                if ui.add(theme::primary("Save")).clicked() {
+                                    self.node.send(Command::Rename { name: text.clone() });
+                                    close = true;
+                                } else if ui.button("Cancel").clicked() {
+                                    close = true;
+                                }
+                            });
+                            if close {
+                                self.rename = None;
+                            }
                         }
-                    }
-                    None => {
-                        ui.label(RichText::new(name).strong());
-                        if ui.small_button("Rename").clicked() {
-                            self.rename = Some(name.to_string());
+                        None => {
+                            ui.horizontal(|ui| {
+                                ui.label(theme::bold(name).size(18.0));
+                                if ui.add(theme::quiet("Rename")).clicked() {
+                                    self.rename = Some(name.to_string());
+                                }
+                            });
                         }
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("ID:");
-                ui.label(RichText::new(util::format_id(id)).monospace().size(20.0));
-            });
-            if let Some(code) = code {
-                ui.horizontal(|ui| {
-                    ui.label("Pairing code:");
-                    let spaced = format!("{} {}", &code[..3], &code[3..]);
-                    ui.label(RichText::new(spaced).monospace().size(20.0));
-                    if ui.small_button("New code").clicked() {
-                        self.node.send(Command::NewPairingCode);
                     }
                 });
-                ui.label(
-                    RichText::new("To pair, type this code on the other PC. Each code works once.")
-                        .weak(),
-                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                big_number(ui, "ID", &util::format_id(id), theme::TEXT);
+                if let Some(code) = code {
+                    ui.add_space(28.0);
+                    big_number(ui, "Pairing code", &format!("{} {}", &code[..3], &code[3..]), ACCENT);
+                    ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
+                        if ui.button("New code").clicked() {
+                            self.node.send(Command::NewPairingCode);
+                        }
+                    });
+                }
+            });
+            if code.is_some() {
+                ui.label(theme::muted("To pair, type this code on the other PC. Each code works once.").size(12.5));
             }
         });
     }
 
     fn device_row(&mut self, ui: &mut egui::Ui, peer: &PeerView) {
-        group(ui, |ui| {
+        theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                status_dot(ui, if peer.online { GREEN } else { GRAY });
-                ui.label(RichText::new(&peer.name).strong().size(15.0));
-                ui.label(RichText::new(util::format_id(&peer.id)).monospace().weak());
+                theme::pc_icon(ui, 40.0, if peer.online { GREEN } else { MUTED });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(theme::bold(&peer.name).size(16.5));
+                    let mut line = util::format_id(&peer.id);
+                    if let Some(addr) = peer.addr {
+                        line.push_str(&format!("   ·   {}", addr.ip()));
+                    }
+                    ui.label(theme::muted(line).monospace().size(12.5));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if peer.paired {
+                        theme::chip(ui, "Paired", ACCENT);
+                    } else {
+                        theme::chip(ui, "Not paired", AMBER);
+                    }
+                    if peer.online {
+                        theme::chip(ui, "Online", GREEN);
+                    } else {
+                        theme::chip(ui, "Offline", MUTED);
+                    }
+                });
             });
-
-            let mut status = vec![if peer.online { "Online" } else { "Offline" }.to_string()];
-            status.push(if peer.paired { "Paired" } else { "Not paired" }.to_string());
-            if let Some(addr) = peer.addr {
-                status.push(addr.ip().to_string());
-            }
-            if peer.connected_to_us {
-                status.push("connected to this PC".to_string());
-            }
-            ui.label(RichText::new(status.join("  ·  ")).weak());
 
             match &peer.session {
                 SessionState::Idle => {}
                 SessionState::Connecting => {
-                    ui.label("Connecting...");
+                    ui.label(theme::muted("Connecting..."));
                 }
                 SessionState::Connected { rtt_ms } => {
                     let text = match rtt_ms {
                         Some(ms) => format!("Connected, encrypted  ·  {ms:.1} ms"),
                         None => "Connected, encrypted".to_string(),
                     };
-                    ui.colored_label(GREEN, text);
+                    ui.horizontal(|ui| {
+                        theme::dot(ui, GREEN);
+                        ui.colored_label(GREEN, text);
+                    });
                 }
                 SessionState::Failed(reason) => {
                     ui.colored_label(RED, format!("Could not connect: {reason}"));
                 }
             }
+            if peer.connected_to_us {
+                ui.label(theme::muted("This PC is connected to it too."));
+            }
 
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if peer.paired {
                     let reachable = peer.addr.is_some();
-                    if ui.add_enabled(reachable, egui::Button::new("View screen")).clicked() {
+                    if ui.add_enabled(reachable, theme::primary("View screen")).clicked() {
                         self.node.send(Command::ViewScreen { id: peer.id.clone() });
                     }
-                    if ui.add_enabled(reachable, egui::Button::new("Send files...")).clicked() {
+                    if ui.add_enabled(reachable, egui::Button::new("Send files")).clicked() {
                         if let Some(paths) =
                             rfd::FileDialog::new().set_title("Choose files to send").pick_files()
                         {
                             self.node.send(Command::SendFiles { id: peer.id.clone(), paths });
                         }
                     }
-                    if ui.add_enabled(reachable, egui::Button::new("Send folder...")).clicked() {
+                    if ui.add_enabled(reachable, egui::Button::new("Send folder")).clicked() {
                         if let Some(folder) =
                             rfd::FileDialog::new().set_title("Choose a folder to send").pick_folder()
                         {
@@ -274,40 +291,37 @@ impl App {
                                 .send(Command::SendFiles { id: peer.id.clone(), paths: vec![folder] });
                         }
                     }
+                    if !peer.online && peer.can_wake && ui.button("Wake up").clicked() {
+                        self.node.send(Command::Wake { id: peer.id.clone() });
+                    }
                     let active = matches!(
                         peer.session,
                         SessionState::Connecting | SessionState::Connected { .. }
                     );
                     if active {
-                        if ui.button("Disconnect").clicked() {
+                        if ui.add(theme::quiet("Disconnect")).clicked() {
                             self.node.send(Command::Disconnect { id: peer.id.clone() });
                         }
-                    } else if ui
-                        .add_enabled(reachable, egui::Button::new("Test connection"))
-                        .clicked()
-                    {
+                    } else if ui.add_enabled(reachable, theme::quiet("Test connection")).clicked() {
                         self.node.send(Command::Connect { id: peer.id.clone() });
                     }
-                    if !peer.online && peer.can_wake && ui.button("Wake up").clicked() {
-                        self.node.send(Command::Wake { id: peer.id.clone() });
-                    }
-                    if ui.button("Forget").clicked() {
+                    if ui.add(theme::quiet("Forget")).clicked() {
                         self.node.send(Command::Forget { id: peer.id.clone() });
                     }
                 } else if let Some(code) = self.pair_codes.get_mut(&peer.id) {
                     let edit = ui.add(
                         egui::TextEdit::singleline(code)
-                            .desired_width(110.0)
+                            .desired_width(120.0)
                             .hint_text("6-digit code"),
                     );
                     let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("Pair").clicked() || entered {
+                    if ui.add(theme::primary("Pair")).clicked() || entered {
                         self.node.send(Command::Pair { id: peer.id.clone(), code: code.clone() });
                         self.pair_codes.remove(&peer.id);
                     } else if ui.button("Cancel").clicked() {
                         self.pair_codes.remove(&peer.id);
                     }
-                } else if ui.button("Pair...").clicked() {
+                } else if ui.add(theme::primary("Pair")).clicked() {
                     self.pair_codes.insert(peer.id.clone(), String::new());
                 }
             });
@@ -332,7 +346,7 @@ impl App {
             self.node.send(Command::SendFiles { id: only.id.clone(), paths });
             return;
         }
-        group(ui, |ui| {
+        theme::card(ui, |ui| {
             if targets.is_empty() {
                 ui.label("Pair with another PC first, then drop the files again.");
                 if ui.button("OK").clicked() {
@@ -343,7 +357,7 @@ impl App {
             ui.label(format!("Send {} dropped item(s) to:", self.dropped.len()));
             ui.horizontal_wrapped(|ui| {
                 for peer in targets {
-                    if ui.button(&peer.name).clicked() {
+                    if ui.add(theme::primary(&peer.name)).clicked() {
                         let paths = std::mem::take(&mut self.dropped);
                         self.node.send(Command::SendFiles { id: peer.id.clone(), paths });
                     }
@@ -357,11 +371,11 @@ impl App {
     }
 
     fn transfer_row(&mut self, ui: &mut egui::Ui, t: &TransferView) {
-        group(ui, |ui| {
+        theme::card(ui, |ui| {
             let direction = if t.incoming { "From" } else { "To" };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(&t.label).strong());
-                ui.label(RichText::new(format!("{direction} {}", t.peer_name)).weak());
+                ui.label(theme::bold(&t.label));
+                ui.label(theme::muted(format!("{direction} {}", t.peer_name)));
             });
             let fraction = if t.total > 0 { t.done as f32 / t.total as f32 } else { 0.0 };
             let amount = format!("{} of {}", human_bytes(t.done), human_bytes(t.total));
@@ -371,7 +385,7 @@ impl App {
                     ui.label("Looking at the files...");
                 }
                 TransferState::Running => {
-                    ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage().fill(ACCENT).desired_height(14.0));
                     let mut line = amount;
                     if t.bytes_per_sec > 1.0 {
                         line.push_str(&format!("  ·  {}/s", human_bytes(t.bytes_per_sec as u64)));
@@ -421,21 +435,21 @@ impl App {
 
     fn transfers(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("File transfers").strong());
+            theme::section(ui, "File transfers");
             let any_finished = snapshot.transfers.iter().any(|t| {
                 !matches!(t.state, TransferState::Preparing | TransferState::Running)
             });
-            if any_finished && ui.small_button("Clear finished").clicked() {
+            if any_finished && ui.add(theme::quiet("Clear finished")).clicked() {
                 self.node.send(Command::ClearTransfers);
             }
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Received files are saved in:").weak());
             ui.label(RichText::new(snapshot.receive_dir.display().to_string()).weak());
-            if ui.small_button("Open").clicked() {
+            if ui.add(theme::quiet("Open")).clicked() {
                 open_in_explorer(&snapshot.receive_dir);
             }
-            if ui.small_button("Change...").clicked() {
+            if ui.add(theme::quiet("Change")).clicked() {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_title("Choose where received files are saved")
                     .pick_folder()
@@ -448,7 +462,7 @@ impl App {
         if snapshot.transfers.is_empty() {
             ui.label(
                 RichText::new(
-                    "Nothing yet. Use \"Send files...\" on a paired PC, or drop files on this window.",
+                    "Nothing yet. Use \"Send files\" on a paired PC, or drop files on this window.",
                 )
                 .weak(),
             );
@@ -507,7 +521,7 @@ impl eframe::App for App {
                     }
                 }
                 let viewer = self.viewer.get_or_insert_with(|| Viewer::new(view, &ctx, !self.watch_only));
-                egui::CentralPanel::default().show(ui, |ui| viewer.show(ui, &self.node, view));
+                viewer.show(ui, &self.node, view);
                 return;
             }
             None => {
@@ -517,10 +531,17 @@ impl eframe::App for App {
             }
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
+        let page = egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(18, 14));
+        egui::CentralPanel::default().frame(page).show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                ui.heading("HomeLink");
-                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    theme::logo(ui, 30.0);
+                    ui.label(theme::bold("HomeLink").size(21.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(theme::muted("Encrypted  ·  home network only").size(12.5));
+                    });
+                });
+                ui.add_space(6.0);
                 self.this_device(
                     ui,
                     &snapshot.my_name,
@@ -528,45 +549,44 @@ impl eframe::App for App {
                     snapshot.pairing_code.as_deref(),
                 );
                 if let Some(name) = &snapshot.shared_with {
-                    ui.add_space(4.0);
-                    group(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            status_dot(ui, RED);
-                            ui.label(
-                                RichText::new(format!("{name} is viewing this screen")).strong(),
-                            );
-                            if ui.button("Stop").clicked() {
-                                self.node.send(Command::StopSharing);
-                            }
+                    egui::Frame::new()
+                        .fill(RED.gamma_multiply(0.14))
+                        .stroke(egui::Stroke::new(1.0, RED.gamma_multiply(0.6)))
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                theme::dot(ui, RED);
+                                ui.label(theme::bold(format!("{name} is viewing this screen")));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.button("Stop").clicked() {
+                                        self.node.send(Command::StopSharing);
+                                    }
+                                });
+                            });
                         });
-                    });
                 } else if let Some(notice) = &snapshot.notice {
-                    ui.add_space(4.0);
-                    ui.label(notice);
+                    ui.label(theme::muted(notice));
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 self.dropped_files(ui, &snapshot);
-                ui.label(RichText::new("Other PCs on this network").strong());
-                ui.add_space(4.0);
+                theme::section(ui, "Other PCs on this network");
                 if snapshot.peers.is_empty() {
-                    ui.label(
-                        RichText::new(
+                    theme::card(ui, |ui| {
+                        ui.label(theme::muted(
                             "No other PCs found yet. Start HomeLink on the other PC; \
                              it will appear here by itself.",
-                        )
-                        .weak(),
-                    );
+                        ));
+                    });
                 }
                 for peer in &snapshot.peers {
                     self.device_row(ui, peer);
-                    ui.add_space(4.0);
                 }
                 self.add_by_address(ui);
 
-                ui.add_space(12.0);
-                ui.separator();
-                ui.add_space(4.0);
+                ui.add_space(14.0);
                 self.transfers(ui, &snapshot);
             });
         });

@@ -26,8 +26,9 @@ use windows_sys::Win32::Security::{
     TOKEN_ALL_ACCESS,
 };
 use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess,
+    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, TerminateProcess,
     WaitForSingleObject, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
@@ -144,6 +145,28 @@ fn start_agent(exe: &Path, session: u32) -> Result<Agent> {
     }
 }
 
+/// Presses Ctrl+Alt+Del the one way Windows allows software to: a service
+/// asking through sas.dll. Needs the "software secure attention" policy,
+/// which the installer turns on for services.
+fn send_secure_attention() {
+    // SAFETY: SendSAS takes one BOOL and returns nothing; the library stays loaded.
+    unsafe {
+        let library = LoadLibraryW(wide("sas.dll").as_ptr());
+        if library.is_null() {
+            tracing::warn!("Ctrl+Alt+Del: sas.dll is not available on this Windows");
+            return;
+        }
+        match GetProcAddress(library, c"SendSAS".as_ptr() as *const u8) {
+            Some(function) => {
+                let send_sas: unsafe extern "system" fn(i32) = std::mem::transmute(function);
+                send_sas(0);
+                tracing::info!("Ctrl+Alt+Del sent");
+            }
+            None => tracing::warn!("Ctrl+Alt+Del: SendSAS was not found"),
+        }
+    }
+}
+
 define_windows_service!(ffi_service_main, service_main);
 
 fn service_main(_arguments: Vec<OsString>) {
@@ -177,6 +200,12 @@ fn serve() -> Result<()> {
     report(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN)?;
     tracing::info!("service running");
 
+    // The agent raises this signal when a viewer asks for Ctrl+Alt+Del. Only
+    // SYSTEM and administrators can open it.
+    // SAFETY: the name is NUL-terminated; the handle lives as long as the service.
+    let attention = unsafe {
+        CreateEventW(std::ptr::null(), 0, 0, wide(homelink_screen::sas::EVENT_NAME).as_ptr())
+    };
     let exe = std::env::current_exe().context("cannot find this program's own path")?;
     let mut agent: Option<Agent> = None;
     let mut last_problem = String::new();
@@ -207,8 +236,22 @@ fn serve() -> Result<()> {
                 }
             }
         }
-        // One second between checks; this is also the pause before a restart.
-        if stop_rx.recv_timeout(Duration::from_secs(1)).is_ok() {
+        // About a second between checks (also the pause before a restart),
+        // spent listening for a Ctrl+Alt+Del request.
+        let mut stopping = false;
+        for _ in 0..5 {
+            if stop_rx.try_recv().is_ok() {
+                stopping = true;
+                break;
+            }
+            // SAFETY: the handle was created above; a null handle just fails the wait.
+            if !attention.is_null() && unsafe { WaitForSingleObject(attention, 200) } == 0 {
+                send_secure_attention();
+            } else if attention.is_null() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        if stopping {
             break;
         }
     }

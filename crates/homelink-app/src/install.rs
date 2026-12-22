@@ -19,6 +19,7 @@ use crate::service::{self, SERVICE_NAME};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const FIREWALL_RULE: &str = "HomeLink";
+const SAS_POLICY_KEY: &str = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
 
 fn program_dir() -> PathBuf {
     let base = std::env::var_os("ProgramFiles").unwrap_or_else(|| "C:\\Program Files".into());
@@ -182,6 +183,11 @@ fn install_steps() -> Result<String> {
         notes.push(format!("Could not open the firewall: {e}"));
     }
 
+    // Lets the service press Ctrl+Alt+Del when a viewer asks for it.
+    if let Err(e) = tool("reg", &["add", SAS_POLICY_KEY, "/v", "SoftwareSASGeneration", "/t", "REG_DWORD", "/d", "1", "/f"]) {
+        notes.push(format!("Ctrl+Alt+Del from another PC will not work: {e}"));
+    }
+
     // 5. A sleeping PC cannot be reached.
     for setting in ["standby-timeout-ac", "hibernate-timeout-ac"] {
         if let Err(e) = tool("powercfg", &["/change", setting, "0"]) {
@@ -226,6 +232,8 @@ fn uninstall_steps() -> Result<String> {
     }
     stop_other_instances();
     let _ = tool("netsh", &["advfirewall", "firewall", "delete", "rule", &format!("name={FIREWALL_RULE}")]);
+
+    let _ = tool("reg", &["delete", SAS_POLICY_KEY, "/v", "SoftwareSASGeneration", "/f"]);
 
     // Pairings made while installed go back to the window's own folder, so
     // opening the window shows the same ID and the same paired PCs.
