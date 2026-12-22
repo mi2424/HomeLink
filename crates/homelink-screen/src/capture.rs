@@ -46,11 +46,14 @@ struct Dxgi {
     /// Where this monitor sits on the Windows desktop, in pixels.
     desktop: RECT,
     adapter_name: String,
+    monitors: u32,
+    monitor: u32,
 }
 
-/// The monitor Windows calls primary: the one whose top-left corner is (0, 0).
-fn primary_output(factory: &IDXGIFactory1) -> Result<(IDXGIAdapter1, IDXGIOutput, RECT)> {
-    let mut first = None;
+/// Every monitor in use, the one Windows calls primary (top-left corner at
+/// (0, 0)) first, the rest left to right.
+fn outputs(factory: &IDXGIFactory1) -> Result<Vec<(IDXGIAdapter1, IDXGIOutput, RECT)>> {
+    let mut all = Vec::new();
     for a in 0.. {
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(a) }) else { break };
         for o in 0.. {
@@ -59,21 +62,25 @@ fn primary_output(factory: &IDXGIFactory1) -> Result<(IDXGIAdapter1, IDXGIOutput
             if !desc.AttachedToDesktop.as_bool() {
                 continue;
             }
-            let rect = desc.DesktopCoordinates;
-            if rect.left == 0 && rect.top == 0 {
-                return Ok((adapter, output, rect));
-            }
-            first.get_or_insert((adapter.clone(), output, rect));
+            all.push((adapter.clone(), output, desc.DesktopCoordinates));
         }
     }
-    first.ok_or_else(|| anyhow!("no monitor is attached to this PC"))
+    all.sort_by_key(|(_, _, rect)| ((rect.left, rect.top) != (0, 0), rect.left, rect.top));
+    if all.is_empty() {
+        bail!("no monitor is attached to this PC");
+    }
+    Ok(all)
 }
 
 impl Dxgi {
-    fn new() -> Result<Self> {
+    fn new(monitor: usize) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("DXGI is not available")?;
-            let (adapter, output, desktop) = primary_output(&factory)?;
+            let mut all = outputs(&factory)?;
+            let monitors = all.len() as u32;
+            // A monitor that was unplugged falls back to the primary one.
+            let monitor = if monitor < all.len() { monitor } else { 0 };
+            let (adapter, output, desktop) = all.swap_remove(monitor);
             let adapter_desc = adapter.GetDesc1()?;
             let name_len = adapter_desc.Description.iter().position(|c| *c == 0).unwrap_or(0);
             let adapter_name = String::from_utf16_lossy(&adapter_desc.Description[..name_len]);
@@ -121,7 +128,7 @@ impl Dxgi {
             device.CreateTexture2D(&desc, None, Some(&mut staging))?;
             let staging = staging.ok_or_else(|| anyhow!("no staging texture"))?;
 
-            Ok(Self { context, duplication, staging, width, height, desktop, adapter_name })
+            Ok(Self { context, duplication, staging, width, height, desktop, adapter_name, monitors, monitor: monitor as u32 })
         }
     }
 
@@ -277,19 +284,30 @@ pub struct Capturer {
     pub desktop: RECT,
     /// The graphics card, or a note that the slow method is in use.
     pub adapter_name: String,
+    /// How many monitors this PC has, and which one this is (0 = primary).
+    pub monitors: u32,
+    pub monitor: u32,
 }
 
 impl Capturer {
+    /// Captures the primary monitor.
     pub fn new() -> Result<Self> {
+        Self::open(0)
+    }
+
+    /// Captures monitor number `monitor` (0 = primary).
+    pub fn open(monitor: usize) -> Result<Self> {
         // HOMELINK_CAPTURE=gdi forces the fallback, for testing it.
         let forced = std::env::var("HOMELINK_CAPTURE").is_ok_and(|v| v.eq_ignore_ascii_case("gdi"));
-        let fast = if forced { Err(anyhow!("turned off by HOMELINK_CAPTURE")) } else { Dxgi::new() };
+        let fast = if forced { Err(anyhow!("turned off by HOMELINK_CAPTURE")) } else { Dxgi::new(monitor) };
         match fast {
             Ok(dxgi) => Ok(Self {
                 width: dxgi.width,
                 height: dxgi.height,
                 desktop: dxgi.desktop,
                 adapter_name: dxgi.adapter_name.clone(),
+                monitors: dxgi.monitors,
+                monitor: dxgi.monitor,
                 method: Method::Dxgi(dxgi),
             }),
             Err(fast_error) => {
@@ -300,6 +318,8 @@ impl Capturer {
                     height: gdi.height,
                     desktop: RECT { left: 0, top: 0, right: gdi.width as i32, bottom: gdi.height as i32 },
                     adapter_name: "plain screen copy (no monitor or no fast capture)".to_string(),
+                    monitors: 1,
+                    monitor: 0,
                     method: Method::Gdi(gdi),
                 })
             }

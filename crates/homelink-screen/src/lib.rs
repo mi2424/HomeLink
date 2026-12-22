@@ -1,6 +1,7 @@
 //! Screen capture, video encoding and decoding, and input injection (Windows).
 
 pub mod capture;
+pub mod clipboard;
 pub mod convert;
 pub mod decoder;
 pub mod desktop;
@@ -9,6 +10,7 @@ pub mod host;
 pub mod input;
 pub mod keyhook;
 pub mod mf;
+pub mod sas;
 pub mod selftest;
 
 /// Call once at startup, before any window exists. Without it Windows gives

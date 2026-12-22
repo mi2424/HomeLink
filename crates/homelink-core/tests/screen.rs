@@ -81,6 +81,35 @@ async fn a_picture_arrives_and_viewing_stops_cleanly() {
     });
     wait_for(&host, "host shows who is viewing", |s| s.shared_with.is_some()).await;
 
+    // Changing the quality restarts the video without ending the view.
+    view.with_picture(|p| p.fresh = false);
+    view.set_quality(0);
+    for _ in 0..200 {
+        if view.with_picture(|p| p.fresh) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(view.with_picture(|p| p.fresh), "no picture after changing the quality");
+    assert_eq!(view.state().status, ViewStatus::Live);
+
+    // With a second monitor, the viewer can switch to it and back.
+    println!("monitors: {}", state.monitors);
+    if state.monitors > 1 {
+        view.select_monitor(1);
+        wait_for(&viewer, "second monitor shown", |s| {
+            s.screen.as_ref().is_some_and(|v| v.state().monitor == 1)
+        })
+        .await;
+        let second = view.state();
+        println!("monitor 2: {}x{}", second.width, second.height);
+        view.select_monitor(0);
+        wait_for(&viewer, "first monitor shown again", |s| {
+            s.screen.as_ref().is_some_and(|v| v.state().monitor == 0)
+        })
+        .await;
+    }
+
     // The screen is shared with one device at a time.
     other.send(Command::ViewScreen { id: host_id.clone() });
     wait_for(&other, "second viewer is refused", |s| {

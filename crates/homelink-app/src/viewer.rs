@@ -15,7 +15,11 @@ pub struct Viewer {
     fullscreen: bool,
     /// Mouse buttons pressed on the picture and not yet released.
     held: Vec<u8>,
+    /// 0 = light on the network, 1 = normal, 2 = sharpest.
+    quality: u8,
 }
+
+const QUALITIES: [&str; 3] = ["Light", "Normal", "Sharpest"];
 
 fn cursor_icon(kind: &str) -> CursorIcon {
     match kind {
@@ -63,6 +67,7 @@ impl Viewer {
             control,
             fullscreen: false,
             held: Vec::new(),
+            quality: 1,
         }
     }
 
@@ -94,6 +99,39 @@ impl Viewer {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             }
             if state.status == ViewStatus::Live {
+                if state.monitors > 1 {
+                    let mut chosen = state.monitor;
+                    egui::ComboBox::from_id_salt("monitor")
+                        .selected_text(format!("Monitor {}", state.monitor + 1))
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for index in 0..state.monitors {
+                                ui.selectable_value(&mut chosen, index, format!("Monitor {}", index + 1));
+                            }
+                        });
+                    if chosen != state.monitor {
+                        self.release_buttons(view);
+                        view.select_monitor(chosen);
+                    }
+                }
+                let mut quality = self.quality;
+                egui::ComboBox::from_id_salt("quality")
+                    .selected_text(format!("Quality: {}", QUALITIES[quality as usize]))
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for (level, name) in QUALITIES.iter().enumerate() {
+                            ui.selectable_value(&mut quality, level as u8, *name);
+                        }
+                    });
+                if quality != self.quality {
+                    self.quality = quality;
+                    view.set_quality(quality);
+                }
+                if self.control
+                    && ui.button("Ctrl+Alt+Del").on_hover_text("Works when HomeLink is installed (install.bat) on the other PC").clicked()
+                {
+                    view.send_ctrl_alt_del();
+                }
                 ui.separator();
                 ui.label(
                     RichText::new(format!(
@@ -161,6 +199,12 @@ impl Viewer {
         }
 
         let controlling = self.control && live && ui.input(|i| i.focused);
+        if controlling {
+            // Text copied here since the last look goes to the other PC.
+            if let Some(text) = homelink_screen::clipboard::changed_text() {
+                view.send_clipboard(text);
+            }
+        }
         match picture_rect {
             Some(rect) if controlling => {
                 self.mouse(ui, view, rect);

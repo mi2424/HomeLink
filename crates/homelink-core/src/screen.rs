@@ -15,7 +15,8 @@ use tokio::sync::{mpsc, Notify as Signal};
 use tokio::time::timeout;
 
 use crate::proto::Msg;
-use crate::secure::{SecureStream, SecureWriter};
+use crate::secure::{SecureReader, SecureStream, SecureWriter};
+use homelink_screen::clipboard;
 
 /// Each side sends something at least this often, so a dead link is noticed.
 const PING_INTERVAL: Duration = Duration::from_secs(2);
@@ -29,6 +30,33 @@ async fn write(writer: &mut SecureWriter, msg: &Msg, data: &[u8]) -> Result<()> 
     timeout(WRITE_LIMIT, writer.send_with_data(msg, data))
         .await
         .map_err(|_| anyhow!("the other PC stopped receiving"))?
+}
+
+/// Reads the `len` bytes of data that follow a message.
+async fn read_data(reader: &mut SecureReader, len: usize, limit: usize) -> Result<Vec<u8>> {
+    if len > limit {
+        bail!("the other PC sent more data than allowed");
+    }
+    let mut data = Vec::with_capacity(len);
+    while data.len() < len {
+        let part = timeout(SILENCE_LIMIT, reader.recv_into(&mut data))
+            .await
+            .map_err(|_| anyhow!("the other PC stopped answering"))??;
+        if part.is_some() {
+            bail!("data was cut short");
+        }
+    }
+    if data.len() != len {
+        bail!("data has the wrong length");
+    }
+    Ok(data)
+}
+
+/// Puts text from the other PC on this PC's clipboard, off the network task.
+fn place_on_clipboard(data: Vec<u8>) {
+    if let Ok(text) = String::from_utf8(data) {
+        tokio::task::spawn_blocking(move || clipboard::set_text(&text));
+    }
 }
 
 // ---------------------------------------------------------------- sharing side
@@ -62,6 +90,27 @@ pub async fn serve(stream: SecureStream, allow_input: bool, stop: Arc<Signal>) -
                 Msg::MouseButton { button, down } => InputEvent::MouseButton { button, down },
                 Msg::MouseWheel { dx, dy } => InputEvent::MouseWheel { dx, dy },
                 Msg::Key { scan, extended, down } => InputEvent::Key { scan, extended, down },
+                Msg::SelectMonitor { index } => {
+                    control.select_monitor(index);
+                    continue;
+                }
+                Msg::Quality { level } => {
+                    control.set_quality(level);
+                    continue;
+                }
+                Msg::Clipboard { len } => {
+                    let data = read_data(&mut reader, len as usize, clipboard::MAX_BYTES).await?;
+                    if allow_input {
+                        place_on_clipboard(data);
+                    }
+                    continue;
+                }
+                Msg::SecureAttention => {
+                    if allow_input && !homelink_screen::sas::request() {
+                        tracing::info!("Ctrl+Alt+Del was asked for, but HomeLink is not installed as a service here");
+                    }
+                    continue;
+                }
                 _ => bail!("unexpected message from the viewer"),
             };
             if allow_input {
@@ -78,8 +127,12 @@ pub async fn serve(stream: SecureStream, allow_input: bool, stop: Arc<Signal>) -
                         let header = Msg::Frame { len: frame.data.len() as u32, key: frame.key, ts: frame.ts_us };
                         write(&mut writer, &header, &frame.data).await?;
                     }
-                    Some(HostEvent::Started { width, height, fps, encoder }) => {
-                        write(&mut writer, &Msg::ScreenStart { width, height, fps, encoder }, &[]).await?;
+                    Some(HostEvent::Started { width, height, fps, encoder, monitors, monitor }) => {
+                        let start = Msg::ScreenStart { width, height, fps, encoder, monitors, monitor };
+                        write(&mut writer, &start, &[]).await?;
+                    }
+                    Some(HostEvent::Clipboard(text)) => {
+                        write(&mut writer, &Msg::Clipboard { len: text.len() as u32 }, text.as_bytes()).await?;
                     }
                     Some(HostEvent::Cursor(kind)) => {
                         write(&mut writer, &Msg::Cursor { kind: kind.to_string() }, &[]).await?;
@@ -125,6 +178,9 @@ pub struct ViewState {
     pub cursor: String,
     pub fps: f32,
     pub mbit_per_sec: f32,
+    /// How many monitors the shared PC has, and which one is shown (0 = primary).
+    pub monitors: u32,
+    pub monitor: u32,
 }
 
 /// The newest decoded picture.
@@ -152,8 +208,11 @@ pub struct ScreenView {
     pub peer_id: String,
     pub peer_name: String,
     shared: Arc<ViewShared>,
-    outgoing: mpsc::UnboundedSender<Msg>,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
 }
+
+/// A message for the shared PC, and the data that follows it (usually none).
+pub(crate) type Outgoing = (Msg, Vec<u8>);
 
 impl std::fmt::Debug for ScreenView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -162,7 +221,7 @@ impl std::fmt::Debug for ScreenView {
 }
 
 impl ScreenView {
-    pub(crate) fn new(peer_id: String, peer_name: String) -> (Self, mpsc::UnboundedReceiver<Msg>) {
+    pub(crate) fn new(peer_id: String, peer_name: String) -> (Self, mpsc::UnboundedReceiver<Outgoing>) {
         let (outgoing, rx) = mpsc::unbounded_channel();
         let shared = Arc::new(ViewShared {
             state: Mutex::new(ViewState {
@@ -173,6 +232,8 @@ impl ScreenView {
                 cursor: "arrow".into(),
                 fps: 0.0,
                 mbit_per_sec: 0.0,
+                monitors: 1,
+                monitor: 0,
             }),
             picture: Mutex::new(Picture::default()),
         });
@@ -196,7 +257,30 @@ impl ScreenView {
             InputEvent::MouseWheel { dx, dy } => Msg::MouseWheel { dx, dy },
             InputEvent::Key { scan, extended, down } => Msg::Key { scan, extended, down },
         };
-        let _ = self.outgoing.send(msg);
+        self.send(msg);
+    }
+
+    fn send(&self, msg: Msg) {
+        let _ = self.outgoing.send((msg, Vec::new()));
+    }
+
+    /// Carries text copied on this PC to the shared PC's clipboard.
+    pub fn send_clipboard(&self, text: String) {
+        let _ = self.outgoing.send((Msg::Clipboard { len: text.len() as u32 }, text.into_bytes()));
+    }
+
+    pub fn select_monitor(&self, index: u32) {
+        self.send(Msg::SelectMonitor { index });
+    }
+
+    /// 0 = light on the network, 1 = normal, 2 = sharpest.
+    pub fn set_quality(&self, level: u8) {
+        self.send(Msg::Quality { level });
+    }
+
+    /// Presses Ctrl+Alt+Del on the shared PC.
+    pub fn send_ctrl_alt_del(&self) {
+        self.send(Msg::SecureAttention);
     }
 
     pub(crate) fn set_status(&self, status: ViewStatus) {
@@ -257,7 +341,7 @@ fn decode_loop(mut jobs: mpsc::Receiver<Job>, view: ScreenView, notify: crate::n
                         tracing::warn!("video decoding failed, asking for a fresh frame: {e:#}");
                         decoder = None;
                         waiting_for_key = true;
-                        let _ = view.outgoing.send(Msg::KeyframeRequest);
+                        view.send(Msg::KeyframeRequest);
                     }
                 }
             }
@@ -270,7 +354,7 @@ fn decode_loop(mut jobs: mpsc::Receiver<Job>, view: ScreenView, notify: crate::n
 pub async fn view(
     stream: SecureStream,
     view: ScreenView,
-    mut outgoing: mpsc::UnboundedReceiver<Msg>,
+    mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
     notify: crate::node::Notify,
     cancel: Arc<Signal>,
 ) -> Result<()> {
@@ -280,16 +364,16 @@ pub async fn view(
     let mut sender = tokio::spawn(async move {
         let mut n = 0u64;
         loop {
-            let msg = match timeout(PING_INTERVAL, outgoing.recv()).await {
-                Ok(Some(msg)) => msg,
+            let (msg, data) = match timeout(PING_INTERVAL, outgoing.recv()).await {
+                Ok(Some(outgoing)) => outgoing,
                 Ok(None) => return Ok(()),
                 Err(_) => {
                     n += 1;
-                    Msg::Ping { n }
+                    (Msg::Ping { n }, Vec::new())
                 }
             };
             let last = matches!(msg, Msg::Bye);
-            write(&mut writer, &msg, &[]).await?;
+            write(&mut writer, &msg, &data).await?;
             if last {
                 return Ok::<(), anyhow::Error>(());
             }
@@ -315,7 +399,7 @@ pub async fn view(
                 .await
                 .map_err(|_| anyhow!("the other PC stopped answering"))??;
             match msg {
-                Msg::ScreenStart { width, height, encoder, .. } => {
+                Msg::ScreenStart { width, height, encoder, monitors, monitor, .. } => {
                     if width == 0 || height == 0 || width > 16384 || height > 16384 {
                         bail!("the other PC announced an impossible screen size");
                     }
@@ -323,30 +407,20 @@ pub async fn view(
                         let mut state = lock(&view.shared.state);
                         state.status = ViewStatus::Live;
                         (state.width, state.height, state.encoder) = (width, height, encoder);
+                        (state.monitors, state.monitor) = (monitors.max(1), monitor);
                     }
                     notify();
                     jobs.send(Job::Start { width, height }).await.map_err(|_| anyhow!("decoder stopped"))?;
                 }
                 Msg::Frame { len, key, ts } => {
                     let len = len as usize;
-                    if len > MAX_FRAME {
-                        bail!("oversized video frame");
-                    }
-                    let mut data = Vec::with_capacity(len);
-                    while data.len() < len {
-                        let part = timeout(SILENCE_LIMIT, reader.recv_into(&mut data))
-                            .await
-                            .map_err(|_| anyhow!("the other PC stopped answering"))??;
-                        if part.is_some() {
-                            bail!("video frame was cut short");
-                        }
-                    }
-                    if data.len() != len {
-                        bail!("video frame has the wrong length");
-                    }
+                    let data = read_data(&mut reader, len, MAX_FRAME).await?;
                     frames += 1;
                     bytes += len;
                     jobs.send(Job::Frame { data, key, ts }).await.map_err(|_| anyhow!("decoder stopped"))?;
+                }
+                Msg::Clipboard { len } => {
+                    place_on_clipboard(read_data(&mut reader, len as usize, clipboard::MAX_BYTES).await?);
                 }
                 Msg::Cursor { kind } => {
                     lock(&view.shared.state).cursor = kind;
@@ -375,7 +449,7 @@ pub async fn view(
         ended = &mut sender => ended.unwrap_or_else(|e| Err(anyhow!("sender task failed: {e}"))),
         _ = cancel.notified() => {
             // Say goodbye so the other PC stops at once instead of timing out.
-            let _ = view.outgoing.send(Msg::Bye);
+            view.send(Msg::Bye);
             let _ = timeout(Duration::from_millis(500), &mut sender).await;
             Ok(())
         }

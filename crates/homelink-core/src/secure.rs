@@ -20,7 +20,7 @@ use crate::proto::Msg;
 
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 /// Mixed into the handshake so only HomeLink peers of the same protocol can complete it.
-const PROLOGUE: &[u8] = b"homelink/3";
+const PROLOGUE: &[u8] = b"homelink/4";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest Noise message, and the largest plaintext that fits in one (minus the 16-byte tag).
 const MAX_MESSAGE: usize = 65535;

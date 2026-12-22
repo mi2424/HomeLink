@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_TAG: &str = "homelink";
 /// Raised whenever devices of different versions could no longer talk to each other.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 pub const DISCOVERY_PORT: u16 = 47800;
 pub const DEFAULT_TCP_PORT: u16 = 47801;
 
@@ -67,7 +67,8 @@ pub enum Msg {
 
     // Screen sharing. Video flows from the shared PC to the viewer, input the other way.
     /// Sent before the first frame and again whenever the picture size changes.
-    ScreenStart { width: u32, height: u32, fps: u32, encoder: String },
+    /// `monitors` is how many the shared PC has, `monitor` the one shown (0 = primary).
+    ScreenStart { width: u32, height: u32, fps: u32, encoder: String, monitors: u32, monitor: u32 },
     /// One H.264 frame of `len` bytes follows as data frames.
     Frame { len: u32, key: bool, ts: u64 },
     /// The shape of the mouse pointer on the shared PC.
@@ -84,4 +85,12 @@ pub enum Msg {
     MouseWheel { dx: f32, dy: f32 },
     /// A physical key by hardware scan code.
     Key { scan: u16, extended: bool, down: bool },
+    /// Either way: text was copied. `len` bytes of UTF-8 follow as data frames.
+    Clipboard { len: u32 },
+    /// Viewer: show another monitor.
+    SelectMonitor { index: u32 },
+    /// Viewer: 0 = light on the network, 1 = normal, 2 = sharpest.
+    Quality { level: u8 },
+    /// Viewer: press Ctrl+Alt+Del on the shared PC.
+    SecureAttention,
 }

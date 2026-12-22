@@ -65,6 +65,18 @@ impl EncoderConfig {
         let bitrate = bits.clamp(8_000_000.0, 80_000_000.0) as u32;
         Self { width, height, fps, bitrate }
     }
+
+    /// The same, adjusted by the viewer's choice: 0 = light on the network,
+    /// 1 = normal, 2 = sharpest.
+    pub fn with_quality(mut self, quality: u8) -> Self {
+        let factor = match quality {
+            0 => 0.35,
+            1 => 1.0,
+            _ => 2.0,
+        };
+        self.bitrate = (self.bitrate as f64 * factor).clamp(3_000_000.0, 120_000_000.0) as u32;
+        self
+    }
 }
 
 enum Event {

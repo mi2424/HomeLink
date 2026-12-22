@@ -72,3 +72,16 @@ Wake-on-LAN: while a paired PC is online its network card address is noted;
 when it is offline a "Wake up" button appears. The other PC's BIOS must
 allow it (Wake on LAN on, Deep Sleep off) and Windows Fast Startup should
 be off.
+
+## Phase 5 (not yet confirmed on a second PC)
+
+While viewing a screen:
+
+- text copied on either PC can be pasted on the other (text only, up to 4 MB;
+  from this PC it is sent while the viewer window is in front and controlling)
+- "Quality" chooses Light, Normal or Sharpest video
+- "Monitor" appears when the other PC has more than one monitor
+- "Ctrl+Alt+Del" works when the other PC runs HomeLink as a service; the
+  installer turns on Windows' "software secure attention" policy for services
+
+Protocol version 4: every PC needs the new program.
