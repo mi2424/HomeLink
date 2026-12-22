@@ -37,6 +37,8 @@ pub enum Intent {
     Transfer,
     /// View and control this device's screen; allowed only for paired devices.
     Screen,
+    /// Look at this device's folders and ask it to send files; paired devices only.
+    Files,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -98,4 +100,13 @@ pub enum Msg {
     Quality { level: u8 },
     /// Viewer: press Ctrl+Alt+Del on the shared PC.
     SecureAttention,
+
+    // Fetching files from the other PC (intent `Files`): one request per connection.
+    /// List this folder; an empty path asks for the starting places.
+    ListDir { path: String },
+    /// The answer: `len` bytes of JSON (a list of `browse::DirEntry`) follow as data frames.
+    DirListing { path: String, parent: Option<String>, truncated: bool, len: u32 },
+    /// Send these files and folders to the PC that asks, as an ordinary transfer.
+    Fetch { paths: Vec<String> },
+    FetchOk,
 }

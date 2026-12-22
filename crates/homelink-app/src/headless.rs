@@ -88,12 +88,24 @@ pub fn run(
     runtime: tokio::runtime::Runtime,
     options: NodeOptions,
     send: Option<(String, Vec<PathBuf>)>,
+    auto_update: bool,
 ) -> Result<()> {
     runtime.block_on(async move {
         let node = node::start(options, Arc::new(|| {})).await?;
         if let Some((id, paths)) = send {
             return send_and_exit(&node, id, paths).await;
         }
+        // Kept alive for as long as the program runs.
+        let _updater = auto_update.then(|| {
+            crate::update::clean_up();
+            let watched = node.clone();
+            crate::update::Updater::start(
+                Duration::from_secs(20),
+                crate::update::AfterInstall::Exit,
+                move || crate::update::is_idle(&watched.snapshot()),
+                || {},
+            )
+        });
         let first = node.snapshot();
         println!(
             "HomeLink running without a window. Name: {}  ID: {}  Port: {}",

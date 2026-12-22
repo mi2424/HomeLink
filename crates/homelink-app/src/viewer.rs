@@ -24,6 +24,8 @@ pub struct Viewer {
     quality: u8,
     /// The menu at the left, open or folded to a narrow strip.
     menu_open: bool,
+    /// Set while another window of the app is in front: nothing goes to the other PC.
+    pub paused: bool,
 }
 
 const QUALITIES: [&str; 3] = ["Light", "Normal", "Sharp"];
@@ -76,6 +78,7 @@ impl Viewer {
             held: Vec::new(),
             quality: 1,
             menu_open: true,
+            paused: false,
         }
     }
 
@@ -235,6 +238,12 @@ impl Viewer {
                 self.send(node, view, true);
             }
         });
+        if ui
+            .add_sized([ui.available_width(), 32.0], egui::Button::new("Get files from this PC"))
+            .clicked()
+        {
+            node.send(Command::Browse { id: view.peer_id.clone(), path: String::new() });
+        }
         ui.label(theme::muted("Or drop files on this window.").size(12.0));
         self.transfers(ui, node, view, snapshot);
 
@@ -368,7 +377,7 @@ impl Viewer {
             );
         }
 
-        let controlling = self.control && live && ui.input(|i| i.focused);
+        let controlling = self.control && live && !self.paused && ui.input(|i| i.focused);
         if controlling {
             // Text copied here since the last look goes to the other PC.
             if let Some(text) = homelink_screen::clipboard::changed_text() {

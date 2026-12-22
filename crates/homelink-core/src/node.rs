@@ -17,6 +17,7 @@ use crate::proto::{Beacon, Intent, Msg, APP_TAG, DEFAULT_TCP_PORT, DISCOVERY_POR
 use crate::secure::SecureStream;
 use crate::store::Store;
 use crate::screen::{ScreenView, ViewStatus};
+use crate::browse::{self, DirEntry};
 use crate::{discovery, pairing, screen, transfer, util, wol};
 
 const BEACON_INTERVAL: Duration = Duration::from_secs(2);
@@ -101,6 +102,8 @@ pub struct Snapshot {
     pub screen: Option<ScreenView>,
     /// Name of the device that is viewing this PC's screen right now.
     pub shared_with: Option<String>,
+    /// The other PC's folder shown in the "Get files" window, while it is open.
+    pub browse: Option<BrowseView>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -130,6 +133,21 @@ pub struct TransferView {
     pub folder: Option<PathBuf>,
 }
 
+/// The folder of another PC that is open in the "Get files" window.
+#[derive(Clone, Debug)]
+pub struct BrowseView {
+    pub peer_id: String,
+    pub peer_name: String,
+    /// Empty while the starting places are shown.
+    pub path: String,
+    pub parent: Option<String>,
+    pub entries: Vec<DirEntry>,
+    pub truncated: bool,
+    /// A folder is being asked for; `entries` still shows the previous one.
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum Command {
     Pair { id: String, code: String },
@@ -154,6 +172,11 @@ pub enum Command {
     StopSharing,
     /// Switch on a paired device that is off (Wake-on-LAN).
     Wake { id: String },
+    /// Show a folder of a paired device; an empty path shows its starting places.
+    Browse { id: String, path: String },
+    CloseBrowse,
+    /// Ask a paired device to send these files and folders of its own to this PC.
+    Fetch { id: String, paths: Vec<String> },
 }
 
 struct Transfer {
@@ -188,6 +211,9 @@ struct Inner {
     next_transfer_id: u64,
     viewing: Option<(ScreenView, Arc<tokio::sync::Notify>)>,
     sharing: Option<(String, Arc<tokio::sync::Notify>)>,
+    browse: Option<BrowseView>,
+    /// Counts folder requests, so a late answer to an older one is dropped.
+    browse_seq: u64,
 }
 
 struct Shared {
@@ -341,6 +367,7 @@ impl NodeHandle {
             receive_dir,
             screen: inner.viewing.as_ref().map(|(view, _)| view.clone()),
             shared_with: inner.sharing.as_ref().map(|(name, _)| name.clone()),
+            browse: inner.browse.clone(),
         }
     }
 }
@@ -372,6 +399,8 @@ pub async fn start(options: NodeOptions, notify: Notify) -> Result<NodeHandle> {
             next_transfer_id: 1,
             viewing: None,
             sharing: None,
+            browse: None,
+            browse_seq: 0,
         }),
         notify,
         private_key,
@@ -602,6 +631,46 @@ async fn handle_incoming(shared: Arc<Shared>, stream: TcpStream) -> Result<()> {
             let result = transfer::receive(&mut stream, &folder, &progress).await;
             finish_transfer(&shared, transfer_id, result.map(|()| Vec::new()));
         }
+        Intent::Files => {
+            let trusted = shared.lock().store.trusted_by_key(&their_key).is_some();
+            if !trusted {
+                stream.send(&Msg::Reject { reason: "this device is not paired".into() }).await?;
+                bail!("unpaired device {their_id} asked for files");
+            }
+            stream.send(&Msg::HelloAck { name: shared.my_name() }).await?;
+            match stream.recv_timeout(REPLY_TIMEOUT).await? {
+                Msg::ListDir { path } => {
+                    let receive_dir = shared.receive_dir();
+                    let listed =
+                        tokio::task::spawn_blocking(move || browse::list(&path, &receive_dir)).await?;
+                    match listed {
+                        Ok(listing) => {
+                            let data = serde_json::to_vec(&listing.entries)?;
+                            stream
+                                .send(&Msg::DirListing {
+                                    path: listing.path,
+                                    parent: listing.parent,
+                                    truncated: listing.truncated,
+                                    len: data.len() as u32,
+                                })
+                                .await?;
+                            stream.send_data(&data).await?;
+                        }
+                        Err(e) => stream.send(&Msg::Reject { reason: format!("{e:#}") }).await?,
+                    }
+                }
+                Msg::Fetch { paths } => {
+                    if paths.is_empty() || paths.len() > browse::MAX_FETCH_PATHS {
+                        stream.send(&Msg::Reject { reason: "too many files asked for at once".into() }).await?;
+                        bail!("{their_id} asked for {} paths", paths.len());
+                    }
+                    tracing::info!("{their_name} asked for {} files or folders", paths.len());
+                    stream.send(&Msg::FetchOk).await?;
+                    start_send(&shared, their_id.clone(), paths.into_iter().map(PathBuf::from).collect());
+                }
+                _ => bail!("expected a request for files"),
+            }
+        }
         Intent::Screen => {
             let stop = Arc::new(tokio::sync::Notify::new());
             let refusal = {
@@ -760,6 +829,16 @@ async fn command_loop(shared: Arc<Shared>, mut commands: mpsc::UnboundedReceiver
                 shared.changed();
             }
             Command::ViewScreen { id } => start_view(&shared, id),
+            Command::Browse { id, path } => start_browse(&shared, id, path),
+            Command::CloseBrowse => {
+                {
+                    let mut inner = shared.lock();
+                    inner.browse = None;
+                    inner.browse_seq += 1;
+                }
+                shared.changed();
+            }
+            Command::Fetch { id, paths } => start_fetch(&shared, id, paths),
             Command::CloseScreen => {
                 if let Some((_, cancel)) = shared.lock().viewing.take() {
                     cancel.notify_one();
@@ -1054,6 +1133,118 @@ fn finish_transfer(shared: &Shared, id: u64, result: Result<Vec<String>>) {
         }
     };
     set_transfer_state(shared, id, state);
+}
+
+/// An older HomeLink does not know the request and just closes the connection.
+fn files_hello_error(e: anyhow::Error) -> anyhow::Error {
+    let text = format!("{e:#}");
+    if text.contains("paired") {
+        e
+    } else {
+        anyhow!("that PC did not accept the request. It may run an older HomeLink version; update it first")
+    }
+}
+
+async fn ask_listing(shared: &Shared, id: &str, path: String) -> Result<browse::Listing> {
+    let (mut stream, _) = open_trusted(shared, id).await?;
+    hello(shared, &mut stream, Intent::Files).await.map_err(files_hello_error)?;
+    stream.send(&Msg::ListDir { path }).await?;
+    let (path, parent, truncated, len) = match stream.recv_timeout(REPLY_TIMEOUT * 4).await? {
+        Msg::DirListing { path, parent, truncated, len } => (path, parent, truncated, len as usize),
+        Msg::Reject { reason } => bail!("{reason}"),
+        _ => bail!("unexpected reply"),
+    };
+    if len > browse::MAX_LISTING_BYTES {
+        bail!("that folder is too large to list");
+    }
+    let mut data = Vec::with_capacity(len);
+    while data.len() < len {
+        let part = timeout(REPLY_TIMEOUT, stream.recv_into(&mut data))
+            .await
+            .map_err(|_| anyhow!("the other PC stopped answering"))??;
+        if part.is_some() {
+            bail!("the folder list was cut short");
+        }
+    }
+    let entries: Vec<DirEntry> = serde_json::from_slice(&data)?;
+    Ok(browse::Listing { path, parent, entries, truncated })
+}
+
+fn start_browse(shared: &Arc<Shared>, id: String, path: String) {
+    let seq = {
+        let mut inner = shared.lock();
+        let peer_name =
+            inner.store.trusted_by_id(&id).map(|t| t.name.clone()).unwrap_or_else(|| id.clone());
+        inner.browse_seq += 1;
+        let mut view = match inner.browse.take() {
+            Some(view) if view.peer_id == id => view,
+            _ => BrowseView {
+                peer_id: id.clone(),
+                peer_name,
+                path: String::new(),
+                parent: None,
+                entries: Vec::new(),
+                truncated: false,
+                loading: true,
+                error: None,
+            },
+        };
+        view.loading = true;
+        view.error = None;
+        inner.browse = Some(view);
+        inner.browse_seq
+    };
+    shared.changed();
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let result = ask_listing(&shared, &id, path).await;
+        {
+            let mut inner = shared.lock();
+            if inner.browse_seq != seq {
+                return;
+            }
+            let Some(view) = inner.browse.as_mut() else { return };
+            view.loading = false;
+            match result {
+                Ok(listing) => {
+                    view.path = listing.path;
+                    view.parent = listing.parent;
+                    view.entries = listing.entries;
+                    view.truncated = listing.truncated;
+                }
+                Err(e) => view.error = Some(format!("{e:#}")),
+            }
+        }
+        shared.changed();
+    });
+}
+
+fn start_fetch(shared: &Arc<Shared>, id: String, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        let count = paths.len();
+        let result = async {
+            let (mut stream, _) = open_trusted(&shared, &id).await?;
+            let name = hello(&shared, &mut stream, Intent::Files).await.map_err(files_hello_error)?;
+            stream.send(&Msg::Fetch { paths }).await?;
+            match stream.recv_timeout(REPLY_TIMEOUT).await? {
+                Msg::FetchOk => Ok(name),
+                Msg::Reject { reason } => bail!("{reason}"),
+                _ => bail!("unexpected reply"),
+            }
+        }
+        .await;
+        shared.set_notice(match result {
+            Ok(name) => format!(
+                "{name} is sending {count} {}. See File transfers below.",
+                if count == 1 { "item" } else { "items" }
+            ),
+            Err(e) => format!("Could not get the files: {e:#}"),
+        });
+    });
 }
 
 fn start_send(shared: &Arc<Shared>, id: String, paths: Vec<PathBuf>) {

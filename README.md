@@ -9,7 +9,7 @@
   <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6">
   <img alt="Written in Rust" src="https://img.shields.io/badge/built%20with-Rust-orange">
   <img alt="MIT license" src="https://img.shields.io/badge/license-MIT-green">
-  <img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-4f8cff">
+  <img alt="Version 1.1.0" src="https://img.shields.io/badge/version-1.1.0-4f8cff">
 </p>
 
 <p align="center">
@@ -20,10 +20,12 @@
 
 - **Remote screen and control.** See another PC's screen and use it with your mouse and keyboard. The video is H.264, encoded on the graphics card (NVIDIA, Intel Quick Sync or AMD, found automatically), with a software fallback.
 - **Large file transfer.** Send files and whole folders of any size. A transfer that stops continues from where it stopped, and every file is checked after it arrives.
+- **Get files from the other PC.** Look through the folders of a PC nobody is sitting at, tick what you want, and it is copied to you.
 - **Finds your PCs by itself.** Every PC running HomeLink on the network appears in the list. No IP addresses to type.
 - **Works on a PC with no monitor.** Installed as a service, a PC is reachable from the moment it is switched on, including its sign-in screen, lock screen and "Do you want to allow this app" prompts.
 - **Wake-on-LAN.** Switch on a sleeping or powered-off PC from the list.
 - **Copy and paste** text between the two PCs, choose the picture quality, pick a monitor, send Ctrl+Alt+Del.
+- **Keeps itself up to date.** A new release is downloaded, checked against the project's signature and installed by itself, also on a PC without a monitor.
 - **Private by design.** PCs are paired once with a 6-digit code. After that every connection is encrypted and only paired PCs are accepted.
 
 <table>
@@ -41,6 +43,7 @@ The menu at the left holds everything you need and folds away to a thin strip wh
 | **Full screen** | The menu folds away by itself |
 | **Ctrl + Alt + Del** | Needs HomeLink installed as a service on the other PC |
 | **Send files / folder** | Or drop files anywhere on the window |
+| **Get files from this PC** | Opens that PC's folders to copy files from |
 | **Quality** | Light for a slow network, Sharp for the crispest text |
 | **Monitor** | Appears when the other PC has more than one |
 
@@ -60,7 +63,7 @@ At the bottom: resolution, frames per second, network use, and which encoder the
 
 ### 1. Download
 
-Get `HomeLink-1.0.0.zip` from the [latest release](../../releases/latest) and unzip it on each PC.
+Get the newest `HomeLink-x.y.z.zip` from the [latest release](../../releases/latest) and unzip it on each PC.
 
 > Windows may show "Windows protected your PC" the first time, because the program is not signed with a paid certificate. Choose **More info**, then **Run anyway**.
 
@@ -86,6 +89,21 @@ On one PC click **Pair** next to the other PC, and type the 6-digit **pairing co
 
 - **View screen** opens the other PC's screen.
 - **Send files** and **Send folder** copy to the other PC. Received files go to `Downloads\HomeLink` (change it at the bottom of the window).
+- **Get files** opens the other PC's folders. Tick files or whole folders and press **Get selected**; they arrive in the same `Downloads\HomeLink` folder, with the usual progress, resume and checking.
+
+<p align="center">
+  <img src="docs/screenshots/get-files.png" alt="The Get files window: folders and files of the other PC with tick boxes and a Get selected button" width="520">
+</p>
+
+## Updates
+
+HomeLink looks for a newer release when it starts and every half hour after that, and installs it by itself when nothing is running (no screen being viewed, no transfer). The window restarts in a few seconds and says "Updated to version ...". A PC that runs HomeLink as a service updates the same way with nobody present.
+
+- Every release is signed with the project's release key. A copy of HomeLink only replaces itself with a file that carries this signature and is newer than itself; anything else is refused and the running version stays.
+- **Check for updates** next to the version number asks right now.
+- `homelink.exe --no-update` switches updating off for that run.
+- Updating needs internet access; everything else in HomeLink does not.
+- Version 1.0.0 cannot update itself. Install 1.1.0 or later once, by hand.
 
 ## A PC without a monitor
 
@@ -111,7 +129,7 @@ What `install.bat` does:
 Good to know:
 
 - While the service runs there is no window on that PC. To pair another PC or rename it: `uninstall.bat`, use the window, `install.bat` again.
-- To update: run the new version's `install.bat`. It replaces the old one.
+- It updates itself (see [Updates](#updates)). To update by hand, run the new version's `install.bat`; it replaces the old one.
 - Files sent to that PC are saved in `C:\Users\Public\Downloads\HomeLink`.
 - **No monitor plugged in at all?** Windows then offers only a small, slow screen. A "dummy" HDMI or DisplayPort plug (a few dollars) gives a normal full-size, fast one.
 
@@ -147,6 +165,8 @@ HomeLink notes the PC's network card address while it is online. When it is offl
 
 - HomeLink is made for a **trusted home network**. It does not work across the internet and does not try to.
 - Only paired PCs can connect. A PC installed as a service does not accept new pairings at all.
+- A paired PC can read any file of the other PC ("Get files"), just as it can see and control its screen.
+- Updates come from this repository's releases and must be signed with the release key, whose private half is not in the repository.
 - One PC views a screen at a time, and a PC with a window shows who is viewing, with a **Stop** button.
 - The service runs as the Windows SYSTEM account. That is what lets it show the sign-in screen, and it means a paired PC has full control of that PC. Pair only PCs you own.
 - Found a security problem? Please open an issue.
@@ -175,6 +195,10 @@ The program is `target\release\homelink.exe`. `cargo test` runs the tests; some 
 | `homelink-app` | The window, the service and the installer |
 
 Useful switches: `homelink --help`, `homelink --version`, `homelink --video-selftest` (which encoder this PC uses, and how fast).
+
+### Making a release
+
+`tools\release.ps1` builds, tests, signs and packs a release; with `-Publish` it pushes the tag and creates the GitHub release, and installed copies pick it up within half an hour. It needs the release key file. A fork that wants its own updates makes its own key with `homelink --new-release-key <file>` and puts the printed public key and its own release address into `crates/homelink-app/src/update.rs`.
 
 ## License
 

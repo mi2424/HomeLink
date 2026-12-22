@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/homelink-core", "crates/homelink-app", "crates/homelink-screen"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 
 # Optimise dependencies in debug builds too; unoptimised encryption is far too slow to test with.
