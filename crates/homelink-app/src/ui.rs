@@ -20,9 +20,19 @@ pub fn run(
     options: NodeOptions,
     choice: RendererChoice,
 ) -> Result<()> {
+    // OpenGL is the default: the Vulkan driver of some Intel graphics chips
+    // crashes the whole process inside wgpu, which no error handling can catch.
     let renderer = match choice {
-        RendererChoice::Glow => eframe::Renderer::Glow,
-        RendererChoice::Auto | RendererChoice::Wgpu => eframe::Renderer::Wgpu,
+        RendererChoice::Auto | RendererChoice::Glow => eframe::Renderer::Glow,
+        RendererChoice::Wgpu => {
+            // Keep wgpu on DirectX 12 for the same reason, unless the user chose otherwise.
+            if std::env::var_os("WGPU_BACKEND").is_none() {
+                // SAFETY: Windows sets environment variables through a thread-safe
+                // system call; the data race this is marked unsafe for is a Unix issue.
+                unsafe { std::env::set_var("WGPU_BACKEND", "dx12") };
+            }
+            eframe::Renderer::Wgpu
+        }
     };
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -32,8 +42,8 @@ pub fn run(
         renderer,
         ..Default::default()
     };
-    // Older graphics chips cannot run the first renderer. Until the first frame
-    // is on screen, a failure restarts the app with the OpenGL one instead.
+    // If OpenGL cannot start, the app restarts itself with the wgpu renderer.
+    // That switch is only allowed until the first frame is on screen.
     report::allow_renderer_switch(choice == RendererChoice::Auto);
     tracing::info!(?renderer, "opening the window");
     let result = eframe::run_native(
@@ -59,7 +69,7 @@ pub fn run(
         Ok(()) => Ok(()),
         Err(e) => {
             tracing::error!("window failed with {renderer:?}: {e}");
-            if report::take_renderer_switch() && report::restart_with_glow() {
+            if report::take_renderer_switch() && report::restart_with_other_renderer() {
                 return Ok(());
             }
             Err(anyhow!("The window could not be opened: {e}"))

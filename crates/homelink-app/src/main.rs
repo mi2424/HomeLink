@@ -19,8 +19,8 @@ Usage: homelink [options]
                       Pairing is turned off in this mode.
   --data-dir <path>   Where the device identity and paired devices are stored.
   --port <number>     Preferred TCP port (default 47801).
-  --renderer <name>   How the window is drawn: auto (default), wgpu or glow.
-                      auto tries wgpu and switches to glow if that fails.
+  --renderer <name>   How the window is drawn: auto (default), glow or wgpu.
+                      auto uses glow (OpenGL) and switches to wgpu if that fails.
   --help              Show this text.
 ";
 

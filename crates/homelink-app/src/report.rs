@@ -78,7 +78,7 @@ pub fn init(data_dir: &Path, show_dialogs: bool) {
             .unwrap_or_else(|| "unknown error".to_string());
         tracing::error!("crash at {location}: {message}");
 
-        if CAN_SWITCH_RENDERER.swap(false, Ordering::SeqCst) && restart_with_glow() {
+        if CAN_SWITCH_RENDERER.swap(false, Ordering::SeqCst) && restart_with_other_renderer() {
             std::process::exit(0);
         }
         fatal(&format!("HomeLink stopped unexpectedly.\n\n{message}\n({location})"), show_dialogs);
@@ -95,8 +95,8 @@ pub fn take_renderer_switch() -> bool {
     CAN_SWITCH_RENDERER.swap(false, Ordering::SeqCst)
 }
 
-/// Starts this program again with the same options plus `--renderer glow`.
-pub fn restart_with_glow() -> bool {
+/// Starts this program again with the same options plus `--renderer wgpu`.
+pub fn restart_with_other_renderer() -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // Drop an earlier "--renderer auto" so the new choice is the only one.
@@ -104,8 +104,8 @@ pub fn restart_with_glow() -> bool {
         args.drain(at..(at + 2).min(args.len()));
     }
     args.push("--renderer".to_string());
-    args.push("glow".to_string());
-    tracing::warn!("the first renderer failed; starting again with --renderer glow");
+    args.push("wgpu".to_string());
+    tracing::warn!("the OpenGL renderer failed; starting again with --renderer wgpu");
     std::process::Command::new(exe).args(args).spawn().is_ok()
 }
 

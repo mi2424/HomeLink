@@ -61,6 +61,8 @@ function Run-Test($title, $dataDir, $extraArgs, $seconds, $keepOpen) {
     $argList = @('--data-dir', "`"$dir`"") + $extraArgs
     try {
         $p = Start-Process -FilePath $exe -ArgumentList $argList -PassThru -RedirectStandardError $err -RedirectStandardOutput $out
+        # Reading the handle now is what lets PowerShell report the exit code later.
+        $null = $p.Handle
     } catch {
         Add "Could not start: $($_.Exception.Message)"
         return
@@ -97,7 +99,7 @@ function Run-Test($title, $dataDir, $extraArgs, $seconds, $keepOpen) {
 
 if (Test-Path $exe) {
     Run-Test 'Test 1: without a window' 'diag-headless' @('--headless') 5 $false
-    Run-Test 'Test 2: window, OpenGL renderer' 'diag-glow' @('--renderer', 'glow') 8 $false
+    Run-Test 'Test 2: window, wgpu renderer' 'diag-wgpu' @('--renderer', 'wgpu') 8 $false
     Run-Test 'Test 3: window, default renderer' 'diag-auto' @() 10 $true
 }
 
